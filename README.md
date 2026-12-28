@@ -202,17 +202,17 @@ A zero or future timestamp invalidates the input. A fault during active control 
 
 ## 4. 配置示例 / Configuration Example
 
-在已解析该模块且尚无 `gimbal` 实例的工程中，`xrobot instance add xiaoshuaijie/SynergeticGimbal --id gimbal` 可添加默认实例。下例取自双偏航哨兵配置，依赖填写为先前创建的实例 ID，六组 PID 使用单引号包裹的 C++ 初始化列表。
+在已解析该模块且尚无 `gimbal` 实例的工程中，`xrobot instance add FHU-RoboMaster/SynergeticGimbal --id gimbal` 可添加默认实例。下例取自双偏航哨兵配置，依赖填写为先前创建的实例 ID，六组 PID 使用单引号包裹的 C++ 初始化列表。
 
 **示例中三轴保持放松。** `calibrated` 为 `false`，`small_min`、`small_max` 和 `big_ratio` 为占位值。仅将 `calibrated` 改为 `true` 后请求运行，仍会触发 `CONFIG`。须按实机填写行程、零位、传动比、反馈周期和 PID，再确认标定。
 
-In a project that has resolved the module and has no `gimbal` instance yet, `xrobot instance add xiaoshuaijie/SynergeticGimbal --id gimbal` adds an instance with default arguments. This example uses the dual-yaw sentry configuration. Dependencies refer to earlier instance IDs. Each PID is a C++ initializer list enclosed in single quotes.
+In a project that has resolved the module and has no `gimbal` instance yet, `xrobot instance add FHU-RoboMaster/SynergeticGimbal --id gimbal` adds an instance with default arguments. This example uses the dual-yaw sentry configuration. Dependencies refer to earlier instance IDs. Each PID is a C++ initializer list enclosed in single quotes.
 
 **The example keeps the motors released.** It sets `calibrated` to `false` and leaves `small_min`, `small_max` and `big_ratio` as placeholders. Changing only `calibrated` to `true` still triggers `CONFIG`. Set the travel limits, zeros, gear ratio, feedback period and PID values for the machine before confirming calibration.
 
 ```yaml
 modules:
-  - module: xiaoshuaijie/SynergeticGimbal
+  - module: FHU-RoboMaster/SynergeticGimbal
     id: gimbal
     args:
       - cmd: cmd
@@ -257,11 +257,11 @@ modules:
       - thread_priority: LibXR::Thread::Priority::HIGH
 ```
 
-本例的 `cmd` 来自 `QDU-Robomaster/CMD`，`motor_small_yaw` 来自 `xiaoshuaijie/RMMotorAncient`，`motor_pit` 和 `motor_big_yaw` 来自两个 `SCNU-Vanguard/VanguardDMMotor` 实例。两路 `xiaoshuaijie/DMimu` 实例分别发布头部和平台数据。云台列在这些实例之后、订阅角度的底盘之前。
+本例的 `cmd` 来自 `QDU-Robomaster/CMD`，`motor_small_yaw` 来自 `FHU-RoboMaster/RMMotorAncient`，`motor_pit` 和 `motor_big_yaw` 来自两个 `FHU-RoboMaster/VanguardDMMotor` 实例。两路 `xiaoshuaijie/DMimu` 实例分别发布头部和平台数据。云台列在这些实例之后、订阅角度的底盘之前。
 
 旧配置中的 `small_can` 和 `param.small_feedback_id` 移至小轴驱动的 `can_bus` 与 `param.feedback_id`。`thread_name`、`task_stack_depth` 和 `thread_priority` 在 `args` 中紧接 `param`，与它同级。
 
-Here `cmd` comes from `QDU-Robomaster/CMD`, `motor_small_yaw` from `xiaoshuaijie/RMMotorAncient`, and `motor_pit` and `motor_big_yaw` from two `SCNU-Vanguard/VanguardDMMotor` instances. Two `xiaoshuaijie/DMimu` instances publish head and platform data. List the gimbal after these instances and before the chassis that subscribes to its angles.
+Here `cmd` comes from `QDU-Robomaster/CMD`, `motor_small_yaw` from `FHU-RoboMaster/RMMotorAncient`, and `motor_pit` and `motor_big_yaw` from two `FHU-RoboMaster/VanguardDMMotor` instances. Two `xiaoshuaijie/DMimu` instances publish head and platform data. List the gimbal after these instances and before the chassis that subscribes to its angles.
 
 For older configurations, move `small_can` and `param.small_feedback_id` to the small yaw driver's `can_bus` and `param.feedback_id`. List `thread_name`, `task_stack_depth` and `thread_priority` directly after `param` at the same level in `args`.
 
@@ -270,12 +270,12 @@ For older configurations, move `small_can` and `param.small_feedback_id` to the 
 ### 模块依赖 / Module Dependencies
 
 - `QDU-Robomaster/CMD@same-or-dev` 提供手动命令、控制模式和遥控链路事件。
-- `QDU-Robomaster/Motor@same-or-dev` 提供三台电机的反馈、使能、放松和力矩控制接口，所用版本须包含 `Motor::Feedback::rx_us`。
+- `FHU-RoboMaster/Motor@same-or-dev` 提供三台电机的反馈、使能、放松和力矩控制接口，所用版本须包含 `Motor::Feedback::rx_us`。
 
 LibXR 提供 PID、Topic、事件、线程和时基。示例使用 XRobot 1.0.1 和 C++20。
 
 - `QDU-Robomaster/CMD@same-or-dev` provides manual commands, control mode and remote link events.
-- `QDU-Robomaster/Motor@same-or-dev` provides feedback, enable, release and torque interfaces for all three motors. The selected version must include `Motor::Feedback::rx_us`.
+- `FHU-RoboMaster/Motor@same-or-dev` provides feedback, enable, release and torque interfaces for all three motors. The selected version must include `Motor::Feedback::rx_us`.
 
 LibXR provides PID, Topics, events, threads and the timebase. The example uses XRobot 1.0.1 and C++20.
 
@@ -297,9 +297,9 @@ The hardware consists of a GM6020 for small yaw, two DM motors and two independe
 
 ### 主机测试 / Host Test
 
-在模块目录用 Linux Bash 运行 [`tests/control_test.cpp`](tests/control_test.cpp)。下面的路径以模块位于 `Modules/xiaoshuaijie/SynergeticGimbal` 为例。测试使用 LibXR PID，覆盖使能超时、重新使能、随动、限位、稳向和故障恢复。
+在模块目录用 Linux Bash 运行 [`tests/control_test.cpp`](tests/control_test.cpp)。下面的路径以模块位于 `Modules/FHU-RoboMaster/SynergeticGimbal` 为例。测试使用 LibXR PID，覆盖使能超时、重新使能、随动、限位、稳向和故障恢复。
 
-Run [`tests/control_test.cpp`](tests/control_test.cpp) from the module directory in Bash on Linux. The paths below assume the module is under `Modules/xiaoshuaijie/SynergeticGimbal`. The test uses LibXR PID and covers arming timeouts, rearming, tracking, travel limits, heading hold and fault recovery.
+Run [`tests/control_test.cpp`](tests/control_test.cpp) from the module directory in Bash on Linux. The paths below assume the module is under `Modules/FHU-RoboMaster/SynergeticGimbal`. The test uses LibXR PID and covers arming timeouts, rearming, tracking, travel limits, heading hold and fault recovery.
 
 ```bash
 LIBXR=../../../Middlewares/Third_Party/LibXR
@@ -310,6 +310,6 @@ c++ -std=c++20 -pthread -DLIBXR_DEFAULT_SCALAR=double -DLIBXR_LOG_LEVEL=0 \
   -I"$LIBXR"/src/{core,system,utils,structure,middleware,driver,structure/queue} \
   -I"$LIBXR"/src/core/{assert,print,rw} \
   -I"$LIBXR"/src/middleware/{database,logger,message,ramfs,terminal} \
-  -I"$MODULES"/QDU-Robomaster/{CMD,Motor} tests/control_test.cpp -o /tmp/synergetic-test
+  -I"$MODULES"/{QDU-Robomaster/CMD,FHU-RoboMaster/Motor} tests/control_test.cpp -o /tmp/synergetic-test
 /tmp/synergetic-test
 ```
