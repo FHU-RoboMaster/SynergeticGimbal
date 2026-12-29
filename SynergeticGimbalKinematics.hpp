@@ -1,0 +1,378 @@
+#pragma once
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+
+#include "libxr_def.hpp"
+#include "libxr_time.hpp"
+#include "pid.hpp"
+
+/**
+ * @brief 三轴关节标定、行程限制和串级 PID 参数。
+ *        Joint calibration, travel limits and cascaded PID settings for all three axes.
+ */
+struct SynergeticControlParam
+{
+  bool calibrated = false;  ///< 已确认三轴标定
+  ///< All three axes have been calibrated
+  bool allow_continuous = false;  ///< 允许大轴连续旋转
+  ///< Allow continuous rotation of the platform
+  float small_zero = 0;  ///< 小轴对中时的编码器角 (rad)
+  ///< Small yaw encoder angle at center (rad)
+  float small_min = 0;  ///< 小轴相对中位的下限 (rad)
+  ///< Lower small yaw limit relative to center (rad)
+  float small_max = 0;  ///< 小轴相对中位的上限 (rad)
+  ///< Upper small yaw limit relative to center (rad)
+  float big_zero = 0;  ///< 大轴关节零位对应的电机角 (rad)
+  ///< Motor angle at the platform joint zero (rad)
+  float big_ratio = 0;  ///< 大轴电机转角与关节转角之比
+  ///< Motor rotation per unit of platform rotation
+  float big_period = 0;  ///< 大轴电机反馈的回绕周期 (rad)，连续位置填 0
+  ///< Platform motor feedback period (rad), 0 for continuous position
+  float big_travel = 0;  ///< 大轴单侧行程 (rad)，无限位填 0
+  ///< Platform travel from zero in either direction (rad), 0 for unlimited travel
+  float follow_sign = 1;  ///< 大轴随动方向，取 +1 或 -1
+  ///< Platform follow direction, +1 or -1
+  float deadband = 0.03f;  ///< 小轴偏角的随动死区半宽 (rad)
+  ///< Half-width of the follow deadband about the small yaw center (rad)
+  float pit_zero = 0;  ///< 俯仰中位的编码器角 (rad)
+  ///< Pitch encoder angle at center (rad)
+  float pit_min = 0;  ///< 俯仰下限的编码器角 (rad)
+  ///< Pitch encoder angle at the lower stop (rad)
+  float pit_max = 0;  ///< 俯仰上限的编码器角 (rad)
+  ///< Pitch encoder angle at the upper stop (rad)
+  float pit_sign = -1;  ///< 俯仰编码器与 IMU 同向取 +1，反向取 -1
+  ///< +1 if the encoder and IMU pitch directions agree, -1 otherwise
+  float yaw_rate = 1;  ///< 满杆偏航角速度 (rad/s)
+  ///< Yaw rate at full stick deflection (rad/s)
+  float pit_rate = 1;  ///< 满杆俯仰角速度 (rad/s)
+  ///< Pitch rate at full stick deflection (rad/s)
+  LibXR::PID<float>::Param pid_yaw_angle{};  ///< 头部偏航角度环 PID，忽略 cycle
+  ///< Head yaw angle-loop PID, cycle ignored
+  LibXR::PID<float>::Param pid_yaw_omega{};  ///< 小轴角速度环 PID
+  ///< Small yaw rate-loop PID
+  LibXR::PID<float>::Param pid_pit_angle{};  ///< 头部俯仰角度环 PID，忽略 cycle
+  ///< Head pitch angle-loop PID, cycle ignored
+  LibXR::PID<float>::Param pid_pit_omega{};  ///< 俯仰角速度环 PID
+  ///< Pitch rate-loop PID
+  LibXR::PID<float>::Param pid_big_follow{};  ///< 大轴随动环 PID，由小轴偏角给定转速
+  ///< Platform follow PID that converts small yaw offset to a rate target
+  LibXR::PID<float>::Param pid_big_omega{};  ///< 大轴角速度环 PID
+  ///< Platform rate-loop PID
+};
+
+/**
+ * @brief 双偏航与俯仰控制算法及其输入输出。
+ *        Dual-yaw and pitch control algorithms, inputs and outputs.
+ */
+namespace Synergetic
+{
+/// 运行期只保留标定和限位，六组 PID 各自持有参数副本。
+/// Retain only joint settings at runtime. Each LibXR PID owns its parameters.
+struct JointSettings
+{
+  explicit JointSettings(const SynergeticControlParam& p)
+      : small_zero(p.small_zero),
+        small_min(p.small_min),
+        small_max(p.small_max),
+        big_zero(p.big_zero),
+        big_ratio(p.big_ratio),
+        big_period(p.big_period),
+        big_travel(p.big_travel),
+        follow_sign(p.follow_sign),
+        deadband(p.deadband),
+        pit_zero(p.pit_zero),
+        pit_sign(p.pit_sign),
+        yaw_rate(p.yaw_rate),
+        pit_rate(p.pit_rate),
+        allow_continuous(p.allow_continuous)
+  {
+  }
+
+  float small_zero, small_min, small_max;
+  float big_zero, big_ratio, big_period, big_travel;
+  float follow_sign, deadband, pit_zero, pit_sign;
+  float yaw_rate, pit_rate;
+  bool allow_continuous;
+};
+
+/// 按 LibXR 当前时基计算间隔。超出时基范围的输入不能参与回绕运算。
+/// Use the configured LibXR wrap range and reject out-of-range timestamps first.
+inline uint64_t ElapsedUs(uint64_t now, uint64_t stamp)
+{
+  const auto max_us = LibXR::Detail::TimebaseMaxValidUs();
+  if (now > max_us || stamp > max_us) return UINT64_MAX;
+  return (LibXR::MicrosecondTimestamp(now) - LibXR::MicrosecondTimestamp(stamp))
+      .ToMicrosecond();
+}
+
+/**
+ * @brief 一个控制周期内采集的命令、惯性测量值与电机反馈。
+ *        Commands, inertial measurements and motor feedback for one control tick.
+ *
+ * @note 所有时间戳共用微秒时基，数据源时间戳为 0 表示尚未收到数据。
+ *       All timestamps use the same microsecond clock. A source timestamp of zero means
+ *       no sample has arrived.
+ */
+struct Sample
+{
+  uint64_t now{};  ///< 采样结束时间 (µs)
+  ///< End of sampling (µs)
+  uint64_t period{};  ///< 相邻采样间隔 (µs)
+  ///< Tick interval (µs)
+  uint64_t command_stamp{};  ///< 手动命令的发布时间
+  ///< Manual command publication time
+  uint64_t head_euler_stamp{};  ///< 头部欧拉角的发布时间
+  ///< Head Euler angle publication time
+  uint64_t head_gyro_stamp{};  ///< 头部角速度的发布时间
+  ///< Head angular velocity publication time
+  uint64_t big_euler_stamp{};  ///< 平台欧拉角的发布时间
+  ///< Platform Euler angle publication time
+  uint64_t big_gyro_stamp{};  ///< 平台角速度的发布时间
+  ///< Platform angular velocity publication time
+  uint64_t small_stamp{};  ///< 小轴反馈帧的接收时间
+  ///< Small yaw feedback reception time
+  uint64_t pit_stamp{};  ///< 俯仰反馈帧的接收时间
+  ///< Pitch feedback reception time
+  uint64_t big_stamp{};  ///< 大轴反馈帧的接收时间
+  ///< Platform motor feedback reception time
+  float yaw{};  ///< 头部惯性偏航角 (rad)
+  ///< Head inertial yaw (rad)
+  float pitch{};  ///< 头部惯性俯仰角 (rad)
+  ///< Head inertial pitch (rad)
+  float gyro_z{};  ///< 头部 Z 轴角速度 (rad/s)
+  ///< Head Z rate (rad/s)
+  float gyro_y{};  ///< 头部 Y 轴角速度 (rad/s)
+  ///< Head Y rate (rad/s)
+  float big_yaw{};  ///< 平台惯性偏航角 (rad)，用于有效性检查
+  ///< Platform inertial yaw used for validation (rad)
+  float big_rate{};  ///< 平台 Z 轴角速度 (rad/s)
+  ///< Platform Z rate (rad/s)
+  float small_position{};  ///< 小轴单圈角 (rad)
+  ///< Small yaw encoder angle (rad)
+  float big_position{};  ///< 大轴电机位置 (rad)
+  ///< Platform motor position (rad)
+  float pit_position{};  ///< 俯仰单圈角 (rad)
+  ///< Pitch encoder angle (rad)
+  float small_temp{};  ///< 小轴温度 (°C)
+  ///< Small yaw temperature (°C)
+  float big_temp{};  ///< 大轴温度 (°C)
+  ///< Platform motor temperature (°C)
+  float pit_temp{};  ///< 俯仰温度 (°C)
+  ///< Pitch motor temperature (°C)
+  float yaw_stick{};  ///< 偏航杆量，按 [-1, 1] 限幅
+  ///< Yaw stick input, clamped to [-1, 1]
+  float pit_stick{};  ///< 俯仰杆量，按 [-1, 1] 限幅
+  ///< Pitch stick input, clamped to [-1, 1]
+  bool manual_online{};  ///< 命令源在线且处于手动模式
+  ///< Command source online in operator control mode
+  bool small_ok{};  ///< 小轴驱动更新成功
+  ///< Small yaw Update returned OK
+  bool pit_ok{};  ///< 俯仰驱动更新成功
+  ///< Pitch Update returned OK
+  bool big_ok{};  ///< 大轴驱动更新成功
+  ///< Platform Update returned OK
+  uint8_t small_state{};  ///< 小轴状态，1 表示正常
+  ///< Small yaw motor state, 1 when ready
+  uint8_t pit_state{};  ///< 俯仰电机状态，0 失能，1 使能，其他值表示故障
+  ///< Pitch motor state, 0 disabled, 1 enabled, other values indicate a fault
+  uint8_t big_state{};  ///< 大轴电机状态，0 失能，1 使能，其他值表示故障
+  ///< Platform motor state, 0 disabled, 1 enabled, other values indicate a fault
+};
+
+/**
+ * @brief 将角度折算到以零为中心的单圈范围。
+ *        Wrap an angle to one revolution centered on zero.
+ *
+ * @param angle 待折算的角度 (rad)。
+ *              Input angle (rad).
+ *
+ * @return 与输入等价的有符号角度，范围为 [-π, π] (rad)。
+ *         Equivalent signed angle in [-π, π] (rad).
+ */
+inline float Wrap(float angle)
+{
+  // 保留半圈角差的符号，避免在 ±π 处改变控制方向。
+  // Preserve the sign of half-turn errors at the ±π boundary.
+  return std::remainder(angle, static_cast<float>(LibXR::TWO_PI));
+}
+
+/**
+ * @brief 三轴云台运动学，跟踪大轴圈数并将头部目标限制在机械行程内。
+ *        Track platform turns and constrain head targets to the joint limits.
+ */
+class Kinematics
+{
+ public:
+  /// 将俯仰限位从编码器坐标换算为相对中位的角度。
+  /// Express the pitch stops as offsets from the encoder center.
+  explicit Kinematics(const SynergeticControlParam& param)
+      : pit_min_(Wrap(param.pit_min - param.pit_zero)),
+        pit_max_(Wrap(param.pit_max - param.pit_zero))
+  {
+  }
+
+  float PitMin() const { return pit_min_; }
+  float PitMax() const { return pit_max_; }
+
+  /// 有行程限制时保留大轴多圈角，发布给底盘时才折算到单圈。
+  /// Keep the multi-turn angle for travel checks and wrap it for the chassis.
+  float BigJointAngle() const { return big_joint_angle_; }
+
+  /// 单圈输出只归一化一次。 / Wrap only if the stored angle is multi-turn.
+  float ReportedBigYaw(const JointSettings& param) const
+  {
+    return param.big_period > 0 && param.big_travel == 0 ? big_joint_angle_
+                                                         : Wrap(big_joint_angle_);
+  }
+
+  /// 大轴已建立参考位置且中途未丢圈。 / The platform reference is still valid.
+  bool HasDatum() const { return have_big_position_ && !datum_lost_; }
+
+  /**
+   * @brief 按传动比将大轴电机位置换算为关节角，回绕反馈按相邻帧的最短角差累加。
+   *        Convert motor position to platform angle using the gear ratio. For wrapping
+   *        feedback, accumulate the shortest displacement between samples.
+   *
+   * @note 回绕反馈中断后，RELAX 也无法恢复丢失的圈数。
+   *       After a gap in wrapping feedback, RELAX cannot recover the lost turn count.
+   *
+   * @param param 大轴标定参数。 / Platform calibration.
+   * @param position 大轴电机位置 (rad)。 / Platform motor position (rad).
+   * @param valid 反馈和采样间隔是否有效。 / Valid feedback and sampling interval.
+   */
+  void UpdateBigYaw(const SynergeticControlParam& param, float position, bool valid)
+  {
+    AccumulateBigYaw(JointSettings(param), position, valid);
+  }
+
+  /// 仅在新帧到达时更新圈数。间隔过大时无法从最短角差恢复真实位移。
+  /// Only integrate new frames. A long gap makes the shortest displacement ambiguous.
+  void TrackBigYaw(const JointSettings& param, const Sample& sample, bool valid,
+                   uint64_t max_gap_us)
+  {
+    if (valid && param.big_period > 0 && last_big_stamp_ != 0)
+    {
+      if (sample.big_stamp == last_big_stamp_) return;
+      valid = ElapsedUs(sample.big_stamp, last_big_stamp_) <= max_gap_us;
+    }
+    if (valid) last_big_stamp_ = sample.big_stamp;
+    AccumulateBigYaw(param, sample.big_position, valid);
+  }
+
+ private:
+  void AccumulateBigYaw(const JointSettings& param, float position, bool valid)
+  {
+    // 只在上电时选取最近零点的圈。掉线后无法推断丢失的圈数。
+    // Choose the nearest turn at boot. A gap can hide entire revolutions.
+    if (datum_lost_) return;
+    if (!valid)
+    {
+      if (have_big_position_ && param.big_period > 0)
+      {
+        datum_lost_ = true;
+      }
+      return;
+    }
+
+    if (param.big_period == 0)
+    {
+      big_joint_angle_ = (position - param.big_zero) / param.big_ratio;
+    }
+    else
+    {
+      const float previous = have_big_position_ ? last_big_position_ : param.big_zero;
+      big_joint_angle_ +=
+          std::remainder(position - previous, param.big_period) / param.big_ratio;
+      if (param.big_travel == 0)
+      {
+        big_joint_angle_ = Wrap(big_joint_angle_);
+      }
+    }
+    last_big_position_ = position;
+    have_big_position_ = true;
+  }
+
+ public:
+  /// 进入闭环时以当前姿态为目标，避免沿用上次使能的目标。
+  /// Start each activation at the measured attitude.
+  void AlignTargets(const Sample& sample)
+  {
+    yaw_target_ = sample.yaw;
+    pit_target_ = sample.pitch;
+  }
+
+  /// 头部惯性角目标和限幅后的角度环误差 (rad)。
+  /// Inertial head targets and constrained angle-loop errors (rad).
+  struct Targets
+  {
+    float yaw;
+    float pit;
+    float yaw_error;
+    float pit_error;
+  };
+
+  /**
+   * @brief 积分摇杆指令，按剩余行程限制头部偏航和俯仰目标。
+   *        Integrate stick commands within the remaining yaw and pitch travel.
+   *
+   * @param param 关节标定和满杆转速。 / Joint calibration and full-stick rates.
+   * @param sample 本拍输入。 / Inputs for this tick.
+   * @param small 小轴相对中位偏角 (rad)。 / Small yaw offset (rad).
+   * @param pit 俯仰相对中位偏角 (rad)。 / Pitch offset (rad).
+   * @param dt 实测控制周期 (s)。 / Measured control period (s).
+   */
+  Targets UpdateTargets(const SynergeticControlParam& param, const Sample& sample,
+                        float small, float pit, float dt)
+  {
+    return CalculateTargets(JointSettings(param), sample, small, pit, dt);
+  }
+
+  /// 控制线程使用构造时保存的标定。 / Use the controller's cached joint settings.
+  Targets CalculateTargets(const JointSettings& param, const Sample& sample, float small,
+                           float pit, float dt)
+  {
+    const float yaw_step =
+        std::clamp(sample.yaw_stick, -1.0f, 1.0f) * param.yaw_rate * dt;
+    const float pit_step =
+        std::clamp(sample.pit_stick, -1.0f, 1.0f) * param.pit_rate * dt;
+
+    const float yaw_error = std::clamp(Wrap(yaw_target_ + yaw_step - sample.yaw),
+                                       param.small_min - small, param.small_max - small);
+    yaw_target_ = Wrap(sample.yaw + yaw_error);
+
+    const float pit_demand =
+        pit + (pit_target_ + pit_step - sample.pitch) * param.pit_sign;
+    // 限幅会掩盖溢出，向保护逻辑传递原始非有限值。
+    // Preserve overflow for the guard before clamping can hide it.
+    if (!std::isfinite(pit_demand))
+    {
+      return {yaw_target_, pit_target_, yaw_error, pit_demand};
+    }
+    const float pit_error =
+        (std::clamp(pit_demand, pit_min_, pit_max_) - pit) * param.pit_sign;
+    pit_target_ = sample.pitch + pit_error;
+    return {yaw_target_, pit_target_, yaw_error, pit_error};
+  }
+
+  /// 俯仰接近 ±90° 时限制偏航角速度增益。
+  /// Bound the yaw rate gain near ±90° pitch.
+  static float YawRate(const Sample& sample)
+  {
+    constexpr float MIN_COS = 0.2f;
+    return sample.gyro_z / LibXR::max(std::cos(sample.pitch), MIN_COS);
+  }
+
+ private:
+  uint64_t last_big_stamp_ = 0;
+  const float pit_min_;
+  const float pit_max_;
+  float yaw_target_ = 0.0f;
+  float pit_target_ = 0.0f;
+  float big_joint_angle_ = 0.0f;
+  float last_big_position_ = 0.0f;
+  bool have_big_position_ = false;
+  bool datum_lost_ = false;
+};
+}  // namespace Synergetic

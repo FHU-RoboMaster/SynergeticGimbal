@@ -3,37 +3,9 @@
 #include <cstdio>
 #include <limits>
 
-#include "../SynergeticGimbal.hpp"
+#include "fixture.hpp"
 
 using namespace Synergetic;
-
-static SynergeticControlParam Calibration()
-{
-  SynergeticControlParam p;
-  p.calibrated = true;
-  p.small_min = -0.5f;
-  p.small_max = 0.6f;
-  p.pit_min = -0.2f;
-  p.pit_max = 0.4f;
-  p.big_ratio = 4;
-  p.pid_pit_angle = {1, 8, 0, 0, 0, 10, false};
-  p.pid_yaw_angle = {1, 12, 0, 0, 0, 10, true};
-  p.pid_yaw_omega = p.pid_pit_omega = {1, 1, 1, 0, 0.5f, 2, false};
-  p.pid_big_follow = {1, 4, 0, 0, 0, 1, false};
-  p.pid_big_omega = {1, 1.4f, 0, 0, 0, 0.5f, false};
-  return p;
-}
-
-static Sample Ready(uint64_t now = 200000)
-{
-  Sample s{};
-  s.now = s.head_gyro_stamp = s.head_euler_stamp = s.big_gyro_stamp = s.big_euler_stamp =
-      s.command_stamp = s.small_stamp = s.pit_stamp = s.big_stamp = now;
-  s.period = 1000;
-  s.small_state = s.big_state = s.pit_state = 1;
-  s.manual_online = s.small_ok = s.pit_ok = s.big_ok = true;
-  return s;
-}
 
 static void Near(float a, float b) { assert(std::abs(a - b) < 1e-5f); }
 
@@ -136,6 +108,170 @@ static void Safety()
   s = Ready();
   s.small_position = -0.56f;
   ExpectFault(s, Fault::TRAVEL);
+}
+
+static void TimingBoundaries()
+{
+  Controller c(Calibration());
+  Activate(c, Ready());
+
+  // 各数据源恰好达到允许的最大年龄。 / Each sample is exactly at its age limit.
+  auto s = Ready(210000);
+  s.period = 10000;
+  s.command_stamp -= 100000;
+  s.head_gyro_stamp -= 50000;
+  s.big_stamp -= 50000;
+  assert(c.Step(Mode::FOLLOW, s).state == State::ACTIVE);
+
+  s = Ready();
+  s.command_stamp = 0;
+  ExpectFault(s, Fault::COMMAND);
+  s.command_stamp = s.now + 1;
+  ExpectFault(s, Fault::COMMAND);
+  s = Ready();
+  s.big_gyro_stamp = s.now + 1;
+  ExpectFault(s, Fault::IMU);
+
+  // 多项异常同时出现时，周期故障优先。 / Timing takes priority over input faults.
+  s.period = 10001;
+  s.manual_online = false;
+  ExpectFault(s, Fault::TIMING);
+}
+
+// 用 STM32 的回绕上界检查使能和反馈时效。
+// Exercise arming and freshness with the STM32 clock's wrap range.
+static void ClockWrap()
+{
+  struct TestClock : LibXR::Timebase
+  {
+    using Timebase::ConfigureWrapRange;
+    using Timebase::GetConfiguredWrapRangeUs;
+  };
+  constexpr uint64_t WRAP = (uint64_t{1} << 32) * 1000;
+  const auto original = TestClock::GetConfiguredWrapRangeUs();
+  TestClock::ConfigureWrapRange(WRAP - 1, UINT32_MAX);
+  assert(Fresh(500, WRAP - 500, 1000));
+  assert(!Fresh(500, WRAP - 501, 1000));
+  assert(!Fresh(500, 501, 50000));
+  assert(!Fresh(500, 0, 50000));
+  assert(!Fresh(500, UINT64_MAX, 50000));
+
+  auto p = Calibration();
+  p.big_period = 4;
+  Controller c(p);
+  Pending(c.Step(Mode::FOLLOW, Ready(WRAP - 1500)));
+  auto s = Ready(500);
+  s.command_stamp = WRAP - 2000;
+  s.pit_stamp = WRAP - 1500;
+  Pending(c.Step(Mode::FOLLOW, s));
+  s = Ready(1500);
+  s.pit_stamp = WRAP - 500;
+  assert(c.Step(Mode::FOLLOW, s).state == State::ACTIVE);
+
+  // 使能后跨回绕收到的第一帧也算新反馈。
+  // The first post-wrap frame also counts as a new frame for arming.
+  Controller crossing(p);
+  Pending(crossing.Step(Mode::FOLLOW, Ready(WRAP - 500)));
+  assert(crossing.Step(Mode::FOLLOW, Ready(500)).state == State::ACTIVE);
+
+  Controller timeout(p);
+  Pending(timeout.Step(Mode::FOLLOW, Ready(WRAP - 50000)));
+  assert(timeout.Step(Mode::FOLLOW, Ready(50000)).fault == Fault::ENABLE_TIMEOUT);
+  TestClock::ConfigureWrapRange(original, UINT32_MAX);
+}
+
+static void FeedbackGap()
+{
+  auto p = Calibration();
+  p.big_period = 4;
+  for (uint64_t gap : {50000U, 51000U})
+  {
+    Controller c(p);
+    Activate(c, Ready());
+    for (uint64_t t = 1000; t < gap; t += 1000)
+    {
+      auto cached = Ready(200000 + t);
+      cached.big_stamp = 200000;
+      assert(c.Step(Mode::FOLLOW, cached).state == State::ACTIVE);
+    }
+    auto s = Ready(200000 + gap);
+    s.big_position = 0.8f;
+    const auto out = c.Step(Mode::FOLLOW, s);
+    if (gap == 50000)
+    {
+      assert(out.state == State::ACTIVE);
+      Near(out.big, 0.2f);
+    }
+    else
+    {
+      Off(out);
+      assert(out.fault == Fault::DATUM_LOST);
+      Near(out.big, 0);
+      Off(c.Step(Mode::RELAX, Ready(252000)));
+      assert(c.Step(Mode::FOLLOW, Ready(253000)).fault == Fault::DATUM_LOST);
+    }
+  }
+
+  // 放松期间也检查丢圈，连续位置反馈则可以重新定位。
+  // Track gaps in RELAX too. A continuous encoder supplies an absolute position.
+  for (float period : {0.0f, 4.0f})
+  {
+    p.big_period = period;
+    Controller c(p);
+    Off(c.Step(Mode::RELAX, Ready()));
+    Off(c.Step(Mode::RELAX, Ready(251000)));
+    const auto out = c.Step(Mode::FOLLOW, Ready(252000));
+    if (period == 0)
+      Pending(out);
+    else
+      assert(out.fault == Fault::DATUM_LOST);
+  }
+}
+
+static void DerivedOverflow()
+{
+  Controller c(Calibration());
+  auto s = Ready();
+  s.yaw_stick = 1;
+  assert(Activate(c, s).yaw_torque > 0);
+  s = Ready(201000);
+  s.gyro_z = std::numeric_limits<float>::max();
+  s.pitch = 1.5f;
+  const auto out = c.Step(Mode::FOLLOW, s);
+  Off(out);
+  assert(out.fault == Fault::OUTPUT);
+  assert(c.Step(Mode::FOLLOW, Ready(202000)).fault == Fault::OUTPUT);
+  Off(c.Step(Mode::RELAX, Ready(203000)));
+  Near(Activate(c, Ready(205000)).yaw_torque, 0);
+
+  Controller pitch(Calibration());
+  s = Ready();
+  s.pitch = std::numeric_limits<float>::max();
+  Activate(pitch, s);
+  s = Ready(201000);
+  s.pitch = -std::numeric_limits<float>::max();
+  assert(pitch.Step(Mode::FOLLOW, s).fault == Fault::OUTPUT);
+}
+
+static void HalfTurnDirection()
+{
+  for (bool cycle : {false, true})
+  {
+    for (float sign : {-1.0f, 1.0f})
+    {
+      auto p = Calibration();
+      p.small_min = -1.9f;
+      p.small_max = 1.9f;
+      p.pid_yaw_angle.cycle = cycle;
+      Controller c(p);
+      Activate(c, Ready());
+      auto s = Ready(201000);
+      s.small_position = -sign * 1.899f;
+      s.yaw = -sign * static_cast<float>(LibXR::PI);
+      const auto out = c.Step(Mode::FOLLOW, s);
+      assert(out.state == State::ACTIVE && sign * out.yaw_torque > 0);
+    }
+  }
 }
 
 static void Arming()
@@ -242,12 +378,50 @@ static void Tracking()
   s = Ready();
   s.big_position = 3.12f;
   Near(geared.Step(Mode::RELAX, s).big, 0.005f);
+  s = Ready(201000);
   s.big_position = -3.12f;
   Near(geared.Step(Mode::FOLLOW, s).big, (p.big_period - 6.22f) / 4);
   s.big_ok = false;
   Off(geared.Step(Mode::RELAX, s));
   s.big_ok = true;
   assert(geared.Step(Mode::FOLLOW, s).fault == Fault::DATUM_LOST);
+}
+
+static void WrapBoundaries()
+{
+  const float pi = static_cast<float>(LibXR::PI);
+  for (float sign : {-1.0f, 1.0f})
+  {
+    // 恰好半圈时保留方向。 / Preserve the direction of an exact half turn.
+    assert(Wrap(sign * pi) == sign * pi);
+    auto p = Calibration();
+    p.big_period = 4.0f;
+    Controller c(p);
+    auto s = Ready();
+    s.big_position = sign * 2.0f;
+    Near(c.Step(Mode::RELAX, s).big, sign * 0.5f);
+    s = Ready(201000);
+    s.big_position = -sign * 1.0f;
+    Near(c.Step(Mode::FOLLOW, s).big, sign * 0.75f);
+  }
+
+  // 行程检查用累积角，不能用发布给底盘的单圈角。
+  // Check travel with the accumulated angle, even after the reported angle wraps.
+  auto p = Calibration();
+  p.big_period = 4.0f;
+  p.big_ratio = 1.0f;
+  p.big_travel = 4.0f;
+  Controller c(p);
+  auto s = Ready();
+  s.big_position = 1.5f;
+  Near(Activate(c, s).big, 1.5f);
+  s = Ready(201000);
+  s.big_position = -1.0f;
+  Near(c.Step(Mode::FOLLOW, s).big, 3.0f);
+  const auto out = c.Step(Mode::FOLLOW, Ready(202000));
+  Near(out.big, Wrap(4.0f));
+  Off(out);
+  assert(out.fault == Fault::TRAVEL);
 }
 
 static void Limits(float angle_i)
@@ -318,11 +492,18 @@ static void InertialHold()
 int main()
 {
   Safety();
+  TimingBoundaries();
+  ClockWrap();
+  FeedbackGap();
+  DerivedOverflow();
+  HalfTurnDirection();
   Arming();
   Rearming();
   Tracking();
+  WrapBoundaries();
   Limits(0);
   Limits(15);
   InertialHold();
-  std::puts("SynergeticGimbal: safety, arming, tracking, limits and hold passed");
+  std::puts(
+      "SynergeticGimbal: safety, timing, arming, tracking, wrap, limits and hold passed");
 }
