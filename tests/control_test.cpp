@@ -63,7 +63,9 @@ static void Safety()
   p.allow_continuous = true;
   Controller continuous(p);
   Activate(continuous, s, Mode::CONTINUOUS);
-  p.big_travel = 0.8f;
+  p.big_unlimited = false;
+  p.big_min = -3.2f;
+  p.big_max = 3.2f;
   assert(Controller(p).Step(Mode::CONTINUOUS, s).fault == Fault::CONTINUOUS_BLOCKED);
   s.big_position = 3.3f;
   assert(Controller(p).Step(Mode::FOLLOW, s).fault == Fault::TRAVEL);
@@ -410,7 +412,10 @@ static void WrapBoundaries()
   auto p = Calibration();
   p.big_period = 4.0f;
   p.big_ratio = 1.0f;
-  p.big_travel = 4.0f;
+  p.big_unlimited = false;
+  p.big_limits_unwrapped = true;
+  p.big_min = -5.0f;
+  p.big_max = 4.0f;
   Controller c(p);
   auto s = Ready();
   s.big_position = 1.5f;
@@ -424,11 +429,91 @@ static void WrapBoundaries()
   assert(out.fault == Fault::TRAVEL);
 }
 
+static void AbsoluteStops()
+{
+  auto p = Calibration();
+  p.small_zero = 3.2581754f;
+  p.small_min = 2.8881754f;
+  p.small_max = 3.7681754f;
+  p.pit_zero = 5.718816f;
+  p.pit_min = 5.687f;
+  p.pit_max = 6.066f;
+  p.big_zero = 1.4283972f;
+  p.big_ratio = 1;
+  p.big_period = static_cast<float>(LibXR::TWO_PI);
+  p.big_unlimited = false;
+  auto s = Ready();
+  s.small_position = p.small_zero;
+  s.pit_position = p.pit_zero;
+  s.big_position = p.big_zero;
+  // The sentry's pending platform calibration must block even a manual enable.
+  assert(Controller(p).Step(Mode::FOLLOW, s).fault == Fault::CONFIG);
+  p.big_min = 0.0f;  // Zero itself is a valid absolute reading at one stop.
+  p.big_max = -2.8f;
+  const Kinematics k(p);
+  Near(k.SmallMin(), -0.37f);
+  Near(k.SmallMax(), 0.51f);
+  Near(k.PitMin(), -0.031816f);
+  Near(k.PitMax(), 0.347184f);
+  Near(k.BigMin(), -p.big_zero);
+  Near(k.BigMax(), p.big_period - 2.8f - p.big_zero);
+  Controller c(p);
+  Pending(c.Step(Mode::FOLLOW, s));
+  s.small_position = p.small_max + 0.06f;
+  assert(c.Step(Mode::FOLLOW, s).fault == Fault::TRAVEL);
+
+  for (auto bad : {&SynergeticControlParam::small_min, &SynergeticControlParam::small_max,
+                   &SynergeticControlParam::big_min, &SynergeticControlParam::big_max,
+                   &SynergeticControlParam::pit_min, &SynergeticControlParam::pit_max})
+  {
+    auto invalid = p;
+    invalid.*bad = std::numeric_limits<float>::quiet_NaN();
+    assert(Controller(invalid).Step(Mode::FOLLOW, s).fault == Fault::CONFIG);
+  }
+  p.big_unlimited = true;
+  assert(Controller(p).Step(Mode::FOLLOW, s).fault == Fault::CONFIG);
+  p.big_unlimited = false;
+  std::swap(p.big_min, p.big_max);
+  assert(Controller(p).Step(Mode::FOLLOW, s).fault == Fault::CONFIG);
+
+  // Signed encoder seam, asymmetric stops and a non-unit gear ratio.
+  p = Calibration();
+  p.big_unlimited = false;
+  p.big_period = 4;
+  p.big_zero = 1.75f;
+  p.big_min = 0.75f;
+  p.big_max = -1.75f;
+  Near(Kinematics(p).BigMin(), -0.25f);
+  Near(Kinematics(p).BigMax(), 0.125f);
+  for (float end : {p.big_min, p.big_max})
+  {
+    Controller bounded(p);
+    auto start = Ready(199000);
+    start.big_position = p.big_zero;
+    Pending(bounded.Step(Mode::FOLLOW, start));
+    s = Ready();
+    s.big_position = end == p.big_min ? 0.76f : -1.76f;
+    assert(bounded.Step(Mode::FOLLOW, s).state == State::ACTIVE);
+    s = Ready(201000);
+    s.big_position = end;
+    auto out = bounded.Step(Mode::FOLLOW, s);
+    Off(out);
+    assert(out.fault == Fault::TRAVEL);
+  }
+}
+
 static void Limits(float angle_i)
 {
   for (float sign : {-1.0f, 1.0f})
   {
     auto p = Calibration();
+    // Both single-turn axes straddle the encoder seam at 0 / 2π.
+    p.small_zero = 0.1f;
+    p.small_min = static_cast<float>(LibXR::TWO_PI) - 0.4f;
+    p.small_max = 0.7f;
+    p.pit_zero = 0.1f;
+    p.pit_min = static_cast<float>(LibXR::TWO_PI) - 0.1f;
+    p.pit_max = 0.5f;
     p.pid_yaw_angle.i = p.pid_pit_angle.i = angle_i;
     p.pid_yaw_angle.i_limit = p.pid_pit_angle.i_limit = 0.5f;
     Controller c(p);
@@ -501,6 +586,7 @@ int main()
   Rearming();
   Tracking();
   WrapBoundaries();
+  AbsoluteStops();
   Limits(0);
   Limits(15);
   InertialHold();

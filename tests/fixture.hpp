@@ -11,6 +11,7 @@ inline SynergeticControlParam Calibration()
   p.pit_min = -0.2f;
   p.pit_max = 0.4f;
   p.big_ratio = 4;
+  p.big_unlimited = true;
   p.pid_pit_angle = {1, 8, 0, 0, 0, 10, false};
   p.pid_yaw_angle = {1, 12, 0, 0, 0, 10, true};
   p.pid_yaw_omega = p.pid_pit_omega = {1, 1, 1, 0, 0.5f, 2, false};

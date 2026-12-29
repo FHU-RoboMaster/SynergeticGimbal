@@ -207,7 +207,7 @@ class Controller
       return false;
     }
 
-    Guard::LimitTorque(output.small, param_.small_min, param_.small_max,
+    Guard::LimitTorque(output.small, kinematics_.SmallMin(), kinematics_.SmallMax(),
                        output.yaw_torque, pid_yaw_angle_, pid_yaw_omega_);
     Guard::LimitTorque(output.pit, kinematics_.PitMin(), kinematics_.PitMax(),
                        output.pit_torque, pid_pit_angle_, pid_pit_omega_);

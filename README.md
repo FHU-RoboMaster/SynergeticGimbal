@@ -8,7 +8,7 @@ SynergeticGimbal 在同一块控制板上控制小偏航轴（小轴）、大偏
 
 控制线程独占三台电机。[SynergeticGimbal.hpp](SynergeticGimbal.hpp) 中的 `ThreadFunc()` 每 1 ms 调用一次 `Update()` 和 `Control()`，依次采集命令与反馈、计算三轴力矩并下发电机指令。`Synergetic::Controller::Step()` 使用实测采样间隔，`Solve()` 将间隔换算为秒供 PID 使用。
 
-接入时只需包含 `SynergeticGimbal.hpp`。[运动学](SynergeticGimbalKinematics.hpp)负责大轴圈数跟踪、俯仰限位换算和头部目标更新。[保护逻辑](SynergeticGimbalGuard.hpp)检查标定参数、反馈时效、行程和力矩输出。控制器在 `Step()` 中锁存首个故障。
+接入时只需包含 `SynergeticGimbal.hpp`。[运动学](SynergeticGimbalKinematics.hpp)负责大轴圈数跟踪、三轴绝对限位换算和头部目标更新。[保护逻辑](SynergeticGimbalGuard.hpp)检查标定参数、反馈时效、行程和力矩输出。控制器在 `Step()` 中锁存首个故障。
 
 小轴和俯仰轴以头部 IMU 的欧拉角和角速度闭环，保持头部朝向。小轴角速度反馈为 `gyro_z / max(cos(pitch), 0.2)`，俯仰角速度反馈为 `gyro_y`。大轴随动外环根据小轴偏离中位的角度给出平台目标角速度，内环以平台 IMU 的 Z 轴角速度为反馈。小轴偏角进入死区后，随动外环复位，内环继续以零角速度为目标。
 
@@ -18,7 +18,7 @@ SynergeticGimbal controls small yaw, large yaw (the platform) and pitch on one b
 
 The thread owns all three motors. In [SynergeticGimbal.hpp](SynergeticGimbal.hpp), `ThreadFunc()` calls `Update()` and `Control()` every 1 ms to sample inputs, compute torque requests and command the motors. `Synergetic::Controller::Step()` uses the measured sample interval, which `Solve()` converts to seconds for the PID loops.
 
-Include only `SynergeticGimbal.hpp` to use the module. [Kinematics](SynergeticGimbalKinematics.hpp) tracks platform turns, converts pitch limits and updates head targets. The [guard](SynergeticGimbalGuard.hpp) checks calibration, feedback age, travel and torque outputs. The controller latches the first fault in `Step()`.
+Include only `SynergeticGimbal.hpp` to use the module. [Kinematics](SynergeticGimbalKinematics.hpp) tracks platform turns, converts absolute stops on all three axes and updates head targets. The [guard](SynergeticGimbalGuard.hpp) checks calibration, feedback age, travel and torque outputs. The controller latches the first fault in `Step()`.
 
 Small yaw and pitch use the head IMU angles and rates to stabilize the head. Rate feedback is `gyro_z / max(cos(pitch), 0.2)` for small yaw and `gyro_y` for pitch. The platform follow loop converts the small yaw offset from center into a rate target. The inner loop uses the platform IMU Z-axis rate as feedback. Inside the deadband, the follow loop resets and the inner loop continues to target zero rate.
 
@@ -30,7 +30,7 @@ The module publishes status every cycle. It publishes the platform joint angle a
 
 - `RELAX` 放松三轴，退出闭环时复位六个 PID，清除锁存的故障码并保留大轴位置跟踪状态。
 - `FOLLOW` 由小轴稳向、大轴随动，俯仰轴独立控制。
-- `CONTINUOUS` 沿用 `FOLLOW` 的控制算法，要求 `allow_continuous = true` 且 `big_travel = 0`。哨兵配置中的小陀螺由底盘执行。
+- `CONTINUOUS` 沿用 `FOLLOW` 的控制算法，要求 `allow_continuous = true` 且 `big_unlimited = true`。哨兵配置中的小陀螺由底盘执行。
 
 运行要求 CMD 在线且处于 `CMD::Mode::CMD_OP_CTRL`。控制器将 `gimbal_cmd` 的 `yaw`、`pit` 限制在 `[-1, 1]`，分别乘以 `yaw_rate`、`pit_rate`，再按实测时间积分为目标角。偏航跨越 ±π 时取最短角差，俯仰按 `pit_sign` 换算编码器与 IMU 的方向。下一周期从限幅后的目标继续积分。小轴或俯仰到达软限位时，若力矩指向限位外，该轴力矩请求和两级 PID 积分清零。
 
@@ -42,7 +42,7 @@ The module publishes status every cycle. It publishes the platform joint angle a
 
 - `RELAX` releases all motors, resets the six PIDs on leaving active control, clears the latched fault code and preserves platform position tracking.
 - `FOLLOW` stabilizes head yaw, drives the platform to center the small yaw axis and controls pitch independently.
-- `CONTINUOUS` uses the same control law as `FOLLOW` and requires `allow_continuous = true` and `big_travel = 0`. In the sentry configuration, the chassis performs the spin.
+- `CONTINUOUS` uses the same control law as `FOLLOW` and requires `allow_continuous = true` and `big_unlimited = true`. In the sentry configuration, the chassis performs the spin.
 
 Control requires CMD to be online in `CMD::Mode::CMD_OP_CTRL`. The controller clamps `yaw` and `pit` from `gimbal_cmd` to `[-1, 1]`, scales them by `yaw_rate` and `pit_rate` and integrates over the measured interval. Yaw takes the shortest path across ±π. Pitch uses `pit_sign` to relate encoder and IMU directions. Each cycle starts from the previous limited targets. At a small yaw or pitch limit, the controller blocks outward torque and clears both PID integrators on that axis.
 
@@ -76,11 +76,13 @@ SynergeticGimbal(CMD& cmd,
 
 - `calibrated` 表示已确认实机标定，默认 `false`。未确认时请求运行会触发 `CONFIG`。
 - `allow_continuous` 允许大轴连续旋转，默认 `false`。机构与线束均须支持连续旋转。
-- `small_zero` 为小轴对中时的编码器角，默认 0。`small_min`、`small_max` 为相对中位的有符号偏角，默认均为 0。
-- `deadband` 为随动死区半宽，默认 0.03，须非负。小轴行程须满足 `-π < small_min < -deadband` 和 `deadband < small_max < π`。
+- `small_zero` 为小轴对中时的编码器角，默认 0。`small_min`、`small_max` 为负向和正向软限位的编码器绝对角，默认均为 0。
+- `deadband` 为随动死区半宽，默认 0.03，须非负。小轴两端减去 `small_zero` 后的最短角差须分别落在 `(-π, -deadband)` 和 `(deadband, π)`。
 - `big_zero` 为大轴关节零位对应的电机位置，`big_ratio` 为电机转角与关节转角之比，默认均为 0。`big_ratio` 须大于 0。
 - `big_period` 为电机位置反馈的回绕周期，默认 0。连续位置填 0，回绕位置填实测的正周期。
-- `big_travel` 为大轴从零位到单侧保护边界的关节角，默认 0。有限行程填正值，无限位填 0。
+- `big_min`、`big_max` 为负向和正向保护边界的电机绝对位置。控制器减去 `big_zero`，按 `big_period` 取最短角差，再除以 `big_ratio`，两端必须一负一正。跨回绕点时按方向填写，原始读数可能出现 `big_min > big_max`。
+- `big_limits_unwrapped` 默认为 `false`。若任一端距零位达到半个反馈周期，设为 `true` 并给两端都填写包含圈数的绝对电机位置。实时采样仍按原周期解回绕。
+- `big_unlimited` 默认为 `false`。两端同时为 0 时拒绝运行。仅确认无限位后才设为 `true`，并将两端都设为 0。
 - `follow_sign` 为大轴随动方向，取 +1 或 -1，默认 +1。
 - `pit_zero`、`pit_min`、`pit_max` 为俯仰中位、下限和上限的编码器绝对角，默认均为 0。两端相对中位的最短角差须分别为负、正，跨度小于 π。
 - `pit_sign` 表示俯仰编码器与 IMU 的方向关系，同向取 +1，反向取 -1，默认 -1。
@@ -104,11 +106,13 @@ All four dependencies are passed by reference. Construct them before the gimbal 
 
 - `calibrated` confirms calibration on the machine. It defaults to `false`, which triggers `CONFIG` on a run request.
 - `allow_continuous` permits continuous platform rotation and defaults to `false`. Both the mechanism and wiring must support unrestricted rotation.
-- `small_zero` is the encoder angle at center. `small_min` and `small_max` are signed offsets from center. All three default to 0.
-- `deadband` is the nonnegative half-width of the follow deadband, default 0.03. Travel must satisfy `-π < small_min < -deadband` and `deadband < small_max < π`.
+- `small_zero` is the encoder angle at center. `small_min` and `small_max` are absolute encoder readings at the negative and positive stops. All three default to 0.
+- `deadband` is the nonnegative half-width of the follow deadband, default 0.03. The shortest offsets of the two stops from `small_zero` must lie in `(-π, -deadband)` and `(deadband, π)`, respectively.
 - `big_zero` is the motor position at platform joint zero. `big_ratio` is motor travel divided by joint travel. Both default to 0. The ratio must be positive.
 - `big_period` is the motor feedback wrap period. Use the default 0 for continuous position or the measured positive period for wrapping feedback.
-- `big_travel` is the platform angle from zero to either travel threshold. Use a positive value for bounded travel or the default 0 for unrestricted travel.
+- `big_min` and `big_max` are absolute motor readings at the negative and positive platform stops. The controller subtracts `big_zero`, takes the shortest displacement for wrapping feedback and divides by `big_ratio`. The resulting offsets must straddle zero. Across the seam the negative stop can have the larger raw reading.
+- `big_limits_unwrapped` defaults to `false`. If either stop is at least half a feedback period from zero, set it to `true` and enter absolute motor positions including the turn count for both stops. Live position tracking still uses `big_period`.
+- `big_unlimited` defaults to `false`, so two zero placeholders block operation. Only for unrestricted travel, set it to `true` and set both stops to zero.
 - `follow_sign` sets the platform follow direction to +1 or -1 and defaults to +1.
 - `pit_zero`, `pit_min` and `pit_max` are absolute pitch encoder angles at center and at the lower and upper stops. All default to 0. The shortest offsets from center must be negative and positive, respectively, and span less than π.
 - `pit_sign` is +1 if the pitch encoder and IMU directions agree or -1 if they differ. It defaults to -1.
@@ -162,14 +166,14 @@ In `Synergetic::Output`, `yaw_target` and `pit_target` are the inertial angle ta
 | 故障码 / Fault | 触发条件 | Trigger |
 | --- | --- | --- |
 | `CONFIG` | 未确认标定，或第 3 节的参数检查未通过 | Calibration is unconfirmed or the settings fail the checks in section 3 |
-| `CONTINUOUS_BLOCKED` | 请求连续旋转时，`allow_continuous` 为假或 `big_travel` 大于 0 | Continuous mode requested with permission off or a positive travel limit |
+| `CONTINUOUS_BLOCKED` | 请求连续旋转时，`allow_continuous` 或 `big_unlimited` 为假 | Continuous mode requested without permission or with bounded travel |
 | `TIMING` | 采样间隔为 0 或超过 10 ms | Sample interval is zero or exceeds 10 ms |
 | `COMMAND` | 手动控制不可用、杆量无效或命令超过 100 ms | Manual control unavailable, invalid stick input or command older than 100 ms |
 | `IMU` | 任一 IMU 输入无效或超过 50 ms | Any IMU input is invalid or older than 50 ms |
 | `MOTOR` | 驱动更新失败、反馈无效或超过 50 ms，或闭环中电机失能 | Driver update failed, feedback invalid or older than 50 ms, or a motor disabled during active control |
 | `TEMPERATURE` | 温度无效、小轴超过 75 °C，或大轴、俯仰任一超过 90 °C | Invalid temperature, small yaw above 75 °C, or platform or pitch above 90 °C |
 | `DATUM_LOST` | 无法确定大轴位置或回绕反馈丢圈 | Platform position unavailable or turn count lost |
-| `TRAVEL` | 大轴达到设定的单侧行程，或小轴、俯仰越过软限位超过 0.05 rad | Platform reaches its configured travel threshold, or small yaw or pitch exceeds a soft limit by more than 0.05 rad |
+| `TRAVEL` | 大轴到达任一保护边界，或小轴、俯仰越过软限位超过 0.05 rad | Platform reaches its configured travel threshold, or small yaw or pitch exceeds a soft limit by more than 0.05 rad |
 | `ENABLE_TIMEOUT` | 等待使能达到 100 ms | Arming reaches the 100 ms deadline |
 | `OUTPUT` | 运动学解算值、角速度目标或力矩请求为非有限值 | Non-finite kinematics, rate target or torque request |
 
@@ -208,9 +212,12 @@ modules:
             small_min: 0.0f
             small_max: 0.0f
             big_zero: 0.0f
+            big_min: 0.0f
+            big_max: 0.0f
+            big_unlimited: false
+            big_limits_unwrapped: false
             big_ratio: 0.0f
             big_period: 0.0f
-            big_travel: 0.0f
             follow_sign: 1.0f
             deadband: 0.03f
             pit_zero: 4.23302031f
@@ -238,11 +245,11 @@ modules:
       - thread_priority: LibXR::Thread::Priority::HIGH
 ```
 
-本例的 `cmd` 来自 `QDU-Robomaster/CMD`，`motor_small_yaw` 来自 `FHU-RoboMaster/RMMotorAncient`，`motor_pit` 和 `motor_big_yaw` 来自两个 `FHU-RoboMaster/VanguardDMMotor` 实例。两路 `xiaoshuaijie/DMimu` 实例分别发布头部和平台数据。云台列在这些实例之后、订阅角度的底盘之前。
+本例的 `cmd` 来自 `QDU-Robomaster/CMD`，`motor_small_yaw` 来自 `FHU-RoboMaster/RMMotor`，`motor_pit` 和 `motor_big_yaw` 来自两个 `FHU-RoboMaster/VanguardDMMotor` 实例。两路 `xiaoshuaijie/DMimu` 实例分别发布头部和平台数据。云台列在这些实例之后、订阅角度的底盘之前。
 
 旧配置中的 `small_can` 和 `param.small_feedback_id` 移至小轴驱动的 `can_bus` 与 `param.feedback_id`。`thread_name`、`task_stack_depth` 和 `thread_priority` 在 `args` 中紧接 `param`，与它同级。
 
-Here `cmd` comes from `QDU-Robomaster/CMD`, `motor_small_yaw` from `FHU-RoboMaster/RMMotorAncient`, and `motor_pit` and `motor_big_yaw` from two `FHU-RoboMaster/VanguardDMMotor` instances. Two `xiaoshuaijie/DMimu` instances publish head and platform data. List the gimbal after these instances and before the chassis that subscribes to its angles.
+Here `cmd` comes from `QDU-Robomaster/CMD`, `motor_small_yaw` from `FHU-RoboMaster/RMMotor`, and `motor_pit` and `motor_big_yaw` from two `FHU-RoboMaster/VanguardDMMotor` instances. Two `xiaoshuaijie/DMimu` instances publish head and platform data. List the gimbal after these instances and before the chassis that subscribes to its angles.
 
 For older configurations, move `small_can` and `param.small_feedback_id` to the small yaw driver's `can_bus` and `param.feedback_id`. List `thread_name`, `task_stack_depth` and `thread_priority` directly after `param` at the same level in `args`.
 
@@ -257,9 +264,9 @@ For older configurations, move `small_can` and `param.small_feedback_id` to the 
 硬件包括一台小轴 GM6020、两台 DM 电机和两颗独立 IMU。BSP 为电机驱动和 IMU 模块提供 CAN、串口等接口。示例中两台 DM 驱动的 `timeout_ms` 均为 50，电机侧通信保护需单独配置。
 
 1. 一颗 IMU 安装在头部，另一颗安装在小轴与大轴之间的平台上。固定大轴、单独转动小轴时，头部航向应变化，平台航向应保持不变。
-2. 在 `RELAX` 下确认三台驱动收到有效反馈，用 `raw_small`、`raw_big`、`raw_pit` 测量零位。小轴限位填相对中位的偏角，俯仰限位填编码器绝对角。
+2. 在 `RELAX` 下确认三台驱动收到有效反馈，用 `raw_small`、`raw_big`、`raw_pit` 测量零位。三轴限位都填对应电机的绝对读数，按负向和正向区分两端。
 3. 大轴转过已知角度时，以电机转角绝对值除以关节转角绝对值得到 `big_ratio`。反馈已是关节角时填 1。若反馈会回绕，控制器先累加相邻读数的最短角差，再按传动比换算关节角。使用回绕反馈时，上电位置与 `big_zero` 的距离须小于半个 `big_period`。
-4. 有限行程的大轴按机械余量设置 `big_travel`，保留 `allow_continuous: false`。核对三轴正方向、量程与限位后再确认 `calibrated`。
+4. 有限行程的大轴预留机械余量后填写 `big_min`、`big_max`，保留 `allow_continuous: false`。核对三轴正方向、量程与限位后再确认 `calibrated`。
 
 - `QDU-Robomaster/CMD@same-or-dev` provides manual commands, control mode and remote link events.
 - `FHU-RoboMaster/Motor@same-or-dev` provides feedback, enable, release and torque interfaces for all three motors. The selected version must include `Motor::Feedback::rx_us`.
@@ -270,9 +277,9 @@ The pitch and platform drivers use DM state codes. A value of 0 means disabled, 
 The hardware consists of a GM6020 for small yaw, two DM motors and two independent IMUs. The BSP provides CAN and serial interfaces to the motor and IMU drivers. Both DM drivers in the example set `timeout_ms` to 50. Configure the motor-side communication protection separately.
 
 1. Mount one IMU on the head and the other on the platform between the two yaw axes. Hold the platform still and turn the small yaw axis. Only the head IMU should register a heading change.
-2. In `RELAX`, confirm valid feedback from all three drivers and measure the zeros using `raw_small`, `raw_big` and `raw_pit`. Use offsets from center for small yaw limits and absolute encoder angles for pitch limits.
+2. In `RELAX`, confirm valid feedback from all three drivers and measure the zeros using `raw_small`, `raw_big` and `raw_pit`. Use absolute readings at the negative and positive stops for all three axes.
 3. Divide the magnitude of motor travel by the known joint travel to obtain `big_ratio`. Use 1 if feedback already reports joint angle. For wrapping feedback, the controller unwraps successive readings using the shortest angular displacement and applies the gear ratio. For wrapping feedback, start within half the feedback period of `big_zero`.
-4. For bounded platform travel, leave mechanical clearance in `big_travel` and keep `allow_continuous: false`. Verify directions, ranges and limits on all axes before setting `calibrated`.
+4. For bounded platform travel, leave mechanical clearance at `big_min` and `big_max` and keep `allow_continuous: false`. Verify directions, ranges and limits on all axes before setting `calibrated`.
 
 <details>
 <summary>主机测试 / Host Test</summary>

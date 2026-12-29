@@ -158,7 +158,7 @@ class Guard
    *
    * @param param 待检查的三轴控制参数。
    *              Three-axis control settings to check.
-   * @param kinematics 已换算的俯仰限位。 / Calibrated pitch limits.
+   * @param kinematics 三轴相对限位。 / Joint limits relative to each axis zero.
    *
    * @return 标定已确认且各项配置满足闭环要求时返回 true。
    *         True if calibration is confirmed and the settings permit closed-loop control.
@@ -166,22 +166,31 @@ class Guard
   static bool ValidateConfig(const SynergeticControlParam& param,
                              const Kinematics& kinematics)
   {
+    const float small_min = kinematics.SmallMin();
+    const float small_max = kinematics.SmallMax();
     const float pit_min = kinematics.PitMin();
     const float pit_max = kinematics.PitMax();
     if (!param.calibrated || !std::isfinite(param.big_zero) ||
         !std::isfinite(param.small_zero) || !std::isfinite(param.big_ratio) ||
         param.big_ratio <= 0 || !std::isfinite(param.big_period) ||
-        param.big_period < 0 || !std::isfinite(param.big_travel) || param.big_travel < 0)
+        param.big_period < 0 || !std::isfinite(param.big_min) ||
+        !std::isfinite(param.big_max))
     {
       return false;
     }
 
-    const bool valid_travel =
-        std::abs(param.pit_sign) == 1 && std::abs(param.follow_sign) == 1 &&
-        param.deadband >= 0 && param.small_min < -param.deadband &&
-        param.small_max > param.deadband && param.small_min > -LibXR::PI &&
-        param.small_max < LibXR::PI && pit_min < 0 && pit_max > 0 &&
-        pit_max - pit_min < LibXR::PI;
+    // 零占位不能隐式取消保护。有限位时，换算后的负、正边界必须分居零位两侧。
+    // Empty limits never imply unlimited motion. Bounded stops must straddle zero.
+    const bool valid_big = param.big_unlimited
+                               ? param.big_min == 0 && param.big_max == 0
+                               : std::isfinite(kinematics.BigMin()) &&
+                                     std::isfinite(kinematics.BigMax()) &&
+                                     kinematics.BigMin() < 0 && kinematics.BigMax() > 0;
+    const bool valid_travel = valid_big && std::abs(param.pit_sign) == 1 &&
+                              std::abs(param.follow_sign) == 1 && param.deadband >= 0 &&
+                              small_min < -param.deadband && small_max > param.deadband &&
+                              small_min > -LibXR::PI && small_max < LibXR::PI &&
+                              pit_min < 0 && pit_max > 0 && pit_max - pit_min < LibXR::PI;
     if (!valid_travel)
     {
       return false;
@@ -233,7 +242,8 @@ class Guard
                            Mode mode, const Sample& sample, const Output& output,
                            bool big_valid)
   {
-    if (mode == Mode::CONTINUOUS && (!param.allow_continuous || param.big_travel > 0))
+    if (mode == Mode::CONTINUOUS &&
+        (!param.allow_continuous || !kinematics.BigUnlimited()))
     {
       return Fault::CONTINUOUS_BLOCKED;
     }
@@ -280,10 +290,11 @@ class Guard
     {
       return Fault::DATUM_LOST;
     }
-    if ((param.big_travel > 0 &&
-         std::abs(kinematics.BigJointAngle()) >= param.big_travel) ||
-        output.small < param.small_min - TRAVEL_MARGIN_RAD ||
-        output.small > param.small_max + TRAVEL_MARGIN_RAD ||
+    if ((!kinematics.BigUnlimited() &&
+         (kinematics.BigJointAngle() <= kinematics.BigMin() ||
+          kinematics.BigJointAngle() >= kinematics.BigMax())) ||
+        output.small < kinematics.SmallMin() - TRAVEL_MARGIN_RAD ||
+        output.small > kinematics.SmallMax() + TRAVEL_MARGIN_RAD ||
         output.pit < kinematics.PitMin() - TRAVEL_MARGIN_RAD ||
         output.pit > kinematics.PitMax() + TRAVEL_MARGIN_RAD)
     {

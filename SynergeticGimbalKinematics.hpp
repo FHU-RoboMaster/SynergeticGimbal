@@ -20,18 +20,24 @@ struct SynergeticControlParam
   ///< Allow continuous rotation of the platform
   float small_zero = 0;  ///< 小轴对中时的编码器角 (rad)
   ///< Small yaw encoder angle at center (rad)
-  float small_min = 0;  ///< 小轴相对中位的下限 (rad)
-  ///< Lower small yaw limit relative to center (rad)
-  float small_max = 0;  ///< 小轴相对中位的上限 (rad)
-  ///< Upper small yaw limit relative to center (rad)
+  float small_min = 0;  ///< 小轴负向软限位的编码器绝对角 (rad)
+  ///< Absolute encoder angle at the negative small yaw stop (rad)
+  float small_max = 0;  ///< 小轴正向软限位的编码器绝对角 (rad)
+  ///< Absolute encoder angle at the positive small yaw stop (rad)
   float big_zero = 0;  ///< 大轴关节零位对应的电机角 (rad)
   ///< Motor angle at the platform joint zero (rad)
+  float big_min = 0;  ///< 大轴负向保护边界的电机绝对位置 (rad)
+  ///< Absolute motor position at the negative platform stop (rad)
+  float big_max = 0;  ///< 大轴正向保护边界的电机绝对位置 (rad)
+  ///< Absolute motor position at the positive platform stop (rad)
+  bool big_unlimited = false;  ///< 确认无限位时设为 true，两端均填 0
+  ///< Explicitly allow unrestricted travel with both limits set to zero
+  bool big_limits_unwrapped = false;  ///< 多圈限位使用已展开的电机绝对位置
+  ///< Multi-turn limits use unwrapped absolute motor positions
   float big_ratio = 0;  ///< 大轴电机转角与关节转角之比
   ///< Motor rotation per unit of platform rotation
   float big_period = 0;  ///< 大轴电机反馈的回绕周期 (rad)，连续位置填 0
   ///< Platform motor feedback period (rad), 0 for continuous position
-  float big_travel = 0;  ///< 大轴单侧行程 (rad)，无限位填 0
-  ///< Platform travel from zero in either direction (rad), 0 for unlimited travel
   float follow_sign = 1;  ///< 大轴随动方向，取 +1 或 -1
   ///< Platform follow direction, +1 or -1
   float deadband = 0.03f;  ///< 小轴偏角的随动死区半宽 (rad)
@@ -74,12 +80,9 @@ struct JointSettings
 {
   explicit JointSettings(const SynergeticControlParam& p)
       : small_zero(p.small_zero),
-        small_min(p.small_min),
-        small_max(p.small_max),
         big_zero(p.big_zero),
         big_ratio(p.big_ratio),
         big_period(p.big_period),
-        big_travel(p.big_travel),
         follow_sign(p.follow_sign),
         deadband(p.deadband),
         pit_zero(p.pit_zero),
@@ -90,8 +93,8 @@ struct JointSettings
   {
   }
 
-  float small_zero, small_min, small_max;
-  float big_zero, big_ratio, big_period, big_travel;
+  float small_zero;
+  float big_zero, big_ratio, big_period;
   float follow_sign, deadband, pit_zero, pit_sign;
   float yaw_rate, pit_rate;
   bool allow_continuous;
@@ -205,14 +208,24 @@ inline float Wrap(float angle)
 class Kinematics
 {
  public:
-  /// 将俯仰限位从编码器坐标换算为相对中位的角度。
-  /// Express the pitch stops as offsets from the encoder center.
+  /// 只在构造时将三轴绝对限位换算为控制环使用的相对关节角。
+  /// Convert absolute stops to joint offsets once, before the control loop starts.
   explicit Kinematics(const SynergeticControlParam& param)
-      : pit_min_(Wrap(param.pit_min - param.pit_zero)),
-        pit_max_(Wrap(param.pit_max - param.pit_zero))
+      : small_min_(Wrap(param.small_min - param.small_zero)),
+        small_max_(Wrap(param.small_max - param.small_zero)),
+        big_min_(BigLimit(param, param.big_min)),
+        big_max_(BigLimit(param, param.big_max)),
+        pit_min_(Wrap(param.pit_min - param.pit_zero)),
+        pit_max_(Wrap(param.pit_max - param.pit_zero)),
+        big_unlimited_(param.big_unlimited)
   {
   }
 
+  float SmallMin() const { return small_min_; }
+  float SmallMax() const { return small_max_; }
+  float BigMin() const { return big_min_; }
+  float BigMax() const { return big_max_; }
+  bool BigUnlimited() const { return big_unlimited_; }
   float PitMin() const { return pit_min_; }
   float PitMax() const { return pit_max_; }
 
@@ -223,8 +236,8 @@ class Kinematics
   /// 单圈输出只归一化一次。 / Wrap only if the stored angle is multi-turn.
   float ReportedBigYaw(const JointSettings& param) const
   {
-    return param.big_period > 0 && param.big_travel == 0 ? big_joint_angle_
-                                                         : Wrap(big_joint_angle_);
+    return param.big_period > 0 && big_unlimited_ ? big_joint_angle_
+                                                  : Wrap(big_joint_angle_);
   }
 
   /// 大轴已建立参考位置且中途未丢圈。 / The platform reference is still valid.
@@ -262,6 +275,19 @@ class Kinematics
   }
 
  private:
+  static float BigLimit(const SynergeticControlParam& param, float position)
+  {
+    // 未标定时传动比可能为零，由 ValidateConfig 拒绝。
+    // The uncalibrated ratio can be zero. ValidateConfig rejects it.
+    if (param.big_unlimited || !(param.big_ratio > 0)) return 0;
+    float offset = position - param.big_zero;
+    if (param.big_period > 0 && !param.big_limits_unwrapped)
+    {
+      offset = std::remainder(offset, param.big_period);
+    }
+    return offset / param.big_ratio;
+  }
+
   void AccumulateBigYaw(const JointSettings& param, float position, bool valid)
   {
     // 只在上电时选取最近零点的圈。掉线后无法推断丢失的圈数。
@@ -285,7 +311,7 @@ class Kinematics
       const float previous = have_big_position_ ? last_big_position_ : param.big_zero;
       big_joint_angle_ +=
           std::remainder(position - previous, param.big_period) / param.big_ratio;
-      if (param.big_travel == 0)
+      if (big_unlimited_)
       {
         big_joint_angle_ = Wrap(big_joint_angle_);
       }
@@ -339,7 +365,7 @@ class Kinematics
         std::clamp(sample.pit_stick, -1.0f, 1.0f) * param.pit_rate * dt;
 
     const float yaw_error = std::clamp(Wrap(yaw_target_ + yaw_step - sample.yaw),
-                                       param.small_min - small, param.small_max - small);
+                                       small_min_ - small, small_max_ - small);
     yaw_target_ = Wrap(sample.yaw + yaw_error);
 
     const float pit_demand =
@@ -366,8 +392,13 @@ class Kinematics
 
  private:
   uint64_t last_big_stamp_ = 0;
+  const float small_min_;
+  const float small_max_;
+  const float big_min_;
+  const float big_max_;
   const float pit_min_;
   const float pit_max_;
+  const bool big_unlimited_;
   float yaw_target_ = 0.0f;
   float pit_target_ = 0.0f;
   float big_joint_angle_ = 0.0f;
