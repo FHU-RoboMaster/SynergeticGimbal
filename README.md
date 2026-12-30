@@ -28,27 +28,69 @@ The module publishes status every cycle. It publishes the platform joint angle a
 
 `GetEvent()` 返回 `LibXR::Event&`。激活 `SynergeticGimbal::Mode` 对应的事件 ID 提交模式请求，控制线程处理请求。上电默认为 `RELAX`。`CMD::CMD_EVENT_START_CTRL` 和 `CMD::CMD_EVENT_LOST_CTRL` 都请求放松，重新上线后需再次请求运行。
 
-- `RELAX` 放松三轴，退出闭环时复位六个 PID，清除锁存的故障码并保留大轴位置跟踪状态。
+- `RELAX` 放松三轴，退出闭环时复位 PID，清除锁存的故障码并保留大轴位置跟踪状态。
 - `FOLLOW` 由小轴稳向、大轴随动，俯仰轴独立控制。
-- `CONTINUOUS` 沿用 `FOLLOW` 的控制算法，要求 `allow_continuous = true` 且 `big_unlimited = true`。哨兵配置中的小陀螺由底盘执行。
+- `CONTINUOUS` 沿用 `FOLLOW` 的控制算法，要求 `allow_continuous = true` 且 `big_unlimited = true`。V2 哨兵不绑定此模式。
 
 运行要求 CMD 在线且处于 `CMD::Mode::CMD_OP_CTRL`。控制器将 `gimbal_cmd` 的 `yaw`、`pit` 限制在 `[-1, 1]`，分别乘以 `yaw_rate`、`pit_rate`，再按实测时间积分为目标角。偏航跨越 ±π 时取最短角差，俯仰按 `pit_sign` 换算编码器与 IMU 的方向。下一周期从限幅后的目标继续积分。小轴或俯仰到达软限位时，若力矩指向限位外，该轴力矩请求和两级 PID 积分清零。
 
+大轴有行程限制时，在每侧保护边界内预留 0.05 rad，最多占该侧行程的四分之一。向外的目标角速度上限为距软限位的剩余弧度乘以 4 s⁻¹。到达软限位时禁止向外驱动，仍允许制动和反向跟随，底盘保持就绪。反打摇杆时小轴先回中，偏角越过另一侧死区后大轴反向跟随。若惯性或外力使大轴到达原保护边界，仍锁存 `TRAVEL`。
+
 从放松状态请求运行时，配置与输入检查通过后进入 `ENABLING`。小轴保持放松，两台 DM 电机失能时接收使能指令，已使能时接收零力矩。三轴都须在本轮使能开始后收到 `state = 1` 的新反馈帧，控制器才进入 `ACTIVE`，以当前头部姿态初始化目标。等待达到 100 ms 时，即使同一周期收到就绪反馈，也会锁存 `ENABLE_TIMEOUT`。
 
-控制线程仅在就绪信号变化时发出 `SynergeticGimbal::Signal` 事件。哨兵配置通过 `EventBinder` 将 `FOLLOW_READY`、`CONTINUOUS_READY` 和 `INACTIVE` 分别绑定到底盘的 `FOLLOW`、`ROTOR` 和 `RELAX`。底盘在云台进入闭环后才开始跟随或旋转。
 
 `GetEvent()` returns a `LibXR::Event&`. Activating a `SynergeticGimbal::Mode` event ID submits a request to the control thread. The gimbal starts in `RELAX`. Both `CMD::CMD_EVENT_START_CTRL` and `CMD::CMD_EVENT_LOST_CTRL` request `RELAX`. A new run request is required after reconnection.
 
-- `RELAX` releases all motors, resets the six PIDs on leaving active control, clears the latched fault code and preserves platform position tracking.
+- `RELAX` releases all motors, resets the PIDs on leaving active control, clears the latched fault code and preserves platform position tracking.
 - `FOLLOW` stabilizes head yaw, drives the platform to center the small yaw axis and controls pitch independently.
-- `CONTINUOUS` uses the same control law as `FOLLOW` and requires `allow_continuous = true` and `big_unlimited = true`. In the sentry configuration, the chassis performs the spin.
+- `CONTINUOUS` uses the same control law as `FOLLOW` and requires `allow_continuous = true` and `big_unlimited = true`. The V2 sentry leaves this mode unbound.
 
 Control requires CMD to be online in `CMD::Mode::CMD_OP_CTRL`. The controller clamps `yaw` and `pit` from `gimbal_cmd` to `[-1, 1]`, scales them by `yaw_rate` and `pit_rate` and integrates over the measured interval. Yaw takes the shortest path across ±π. Pitch uses `pit_sign` to relate encoder and IMU directions. Each cycle starts from the previous limited targets. At a small yaw or pitch limit, the controller blocks outward torque and clears both PID integrators on that axis.
 
+For bounded platform travel, each soft stop sits 0.05 rad inside its hard boundary, capped at one quarter of the travel on that side. The outward rate target is limited to the remaining distance in radians times 4 s⁻¹. At the soft stop, braking and inward torque remain available and the chassis stays ready. Reversing the stick moves small yaw first. The platform follows once small yaw crosses the opposite edge of the deadband. Reaching the hard boundary still latches `TRAVEL`.
+
 A run request from `RELAX` enters `ENABLING` once configuration and input checks pass. Small yaw stays relaxed. Each DM motor receives an enable command if disabled or zero torque if enabled. All three motors must report `state = 1` in new frames received after arming began. The controller then enters `ACTIVE` and initializes the targets from the measured head attitude. At 100 ms, `ENABLE_TIMEOUT` takes priority over feedback arriving in the same cycle.
 
-The control thread emits a `SynergeticGimbal::Signal` event only when the readiness signal changes. In the sentry configuration, `EventBinder` maps `FOLLOW_READY`, `CONTINUOUS_READY` and `INACTIVE` to chassis `FOLLOW`, `ROTOR` and `RELAX`, respectively. The chassis waits for active gimbal control before following or spinning.
+
+### V2 哨兵 / Sentry
+
+标准 DR16 没有快照发布接口。使用该版本时省略 DR16 的第四个参数，将云台的 `snapshot_topic` 设为 `nullptr`，使用手动事件控制。以下配置需要支持快照的 DR16 扩展或等效的 `Synergetic::RemoteFrame` 发布者。
+
+Stock DR16 has no snapshot publisher. Omit its fourth argument and leave the gimbal's `snapshot_topic` at `nullptr` for manual events. The following setup requires a snapshot-capable DR16 extension or an equivalent `Synergetic::RemoteFrame` publisher.
+
+将 DR16 第四个构造参数和云台的 `snapshot_topic` 都设为 `"dr16_snapshot"`。默认空指针保留旧的手动事件路径。哨兵固定使用 `CMD_OP_CTRL`，用每次 FeedRC 的同帧副本读取杆量，仍检查 CMD 在线、模式与命令时效。首次快照只建立档位。使能和断联接管要求四通道均在 1024 ± 10，且没有 WASD 或鼠标 X/Y 运动。右 BOT 与 MID 同义，两者间切换不会重新授权。
+
+Set the fourth DR16 constructor argument and the gimbal's `snapshot_topic` to `"dr16_snapshot"`. A null pointer keeps the legacy manual event path. Keep CMD in OP. The sentry reads a copy of the same stick payload passed to FeedRC and checks CMD link, mode and freshness. The first snapshot establishes switch positions. Arming and takeover require all four channels within 1024 ± 10 and no WASD or mouse X/Y movement. Right BOT and MID are equivalent. Switching between them grants no new authorization.
+
+| 左 / Left | 右 TOP / Manual | 右 MID 或 BOT / Auto request | 底盘 / Chassis |
+|---|---|---|---|
+| TOP | RELAX | RELAX | RELAX |
+| MID | 手动 / Manual | 跟踪或手动回退 / Track or manual fallback | 已有许可才跟随 / Existing permit only |
+| BOT | 手动 / Manual | 跟踪或巡逻 / Track or patrol | RELAX |
+
+- 左 TOP/MID/BOT 对应 `Mode::RELAX/FOLLOW/AUTOPATROL`。右 TOP/MID/BOT 对应 `Source::MANUAL/AUTO_MID/AUTO_BOT`。只有 `Signal::CHASSIS_FOLLOW` 允许底盘运行，`CHASSIS_RELAX` 撤销，`LOCAL_ACTIVE` 仅表示云台闭环。旧 `FOLLOW_READY` 和 `CONTINUOUS_READY` 仅用于旧接口。
+- Left TOP/MID/BOT map to RELAX/FOLLOW/AUTOPATROL. Right TOP/MID/BOT map to MANUAL/AUTO_MID/AUTO_BOT. Only CHASSIS_FOLLOW authorizes movement. CHASSIS_RELAX revokes it. LOCAL_ACTIVE indicates closed-loop gimbal operation. Legacy READY events remain available on the old path.
+- 自动帧须先于请求到达。无首帧或同微秒拒绝，晚到不补执行。已接受自动来源后超时锁存 `LINK_HOLD`，按进入时三轴惯性角保持。恢复发包后仍需右 TOP 并回中。接管后，左 BOT 下重新拨右 TOP → MID 可恢复自动。恢复底盘则保持右 TOP，另拨左 TOP → MID，先放松再使能。遥控断联直接放松。
+- A valid sample must precede the switch request. Missing, simultaneous or late first frames cannot activate it. A stream timeout latches LINK_HOLD at the three measured inertial angles. Restoring packets alone cannot release it. Select right TOP and center the sticks. To return to automatic control with left BOT, move right TOP → MID after fresh data arrives. For chassis follow, keep right TOP and move left TOP → MID to release and rearm. RC loss releases all axes.
+
+### 帧、参数与诊断 / Frames, parameters and diagnostics
+
+`auto_enabled` 默认关闭。开启时云台先创建 `auto_topic`（默认 `synergetic_auto_cmd`），仅线程上下文发布 `Synergetic::AutoFrame`。`rx_us` 为首次接收时本地微秒时间，非零且帧龄 ≤ `auto_timeout_us`。同一 `source_epoch` 的 `seq` 按 uint32 半区间向前推进。新会话先调用 `ResetAutoSession(new_epoch)`。只有 `valid && !has_target` 明确表示无目标。跟踪载荷为头部 IMU 惯性系 yaw/pit、速度和加速度，单位 rad、rad/s、rad/s²。`FeedAI` 不提供此输入。
+
+Automatic motion defaults off. When enabled, the gimbal creates `synergetic_auto_cmd` before registering its callback. Publish `Synergetic::AutoFrame` from a thread. Set `rx_us` once at local reception. A nonzero timestamp remains valid through `auto_timeout_us` inclusive. Sequence numbers advance within the unsigned 32-bit half range. Call `ResetAutoSession(new_epoch)` explicitly before changing sessions. Only `valid && !has_target` reports no target. Tracking uses head IMU inertial yaw/pitch angles, rates and accelerations in rad, rad/s and rad/s². FeedAI cannot supply these frames.
+
+| 参数 / Parameter | 约束 / Constraints |
+|---|---|
+| `auto_timeout_us` | 正值，实测后设置 / Positive, measure packet timing first |
+| `pid_big_hold` | 独立惯性角环，禁用 cycle，不超过随动环限速 / Separate inertial loop, cycle off, capped by follow speed |
+| `j_yaw, j_pit` | kg·m²，非负，默认零 / Nonnegative inertia, zero by default |
+| `patrol_yaw_rate` | rad/s，正值，受手动和外环上限约束 / Positive, within manual and angle-loop limits |
+| `patrol_range, patrol_omega` | rad、rad/s，乘积不超过 pit_rate。按两侧余量缩幅 / Symmetric excursion limited by travel and pitch rate |
+| `pit_max_torque, big_max_torque` | N·m，匹配驱动 t_max，与速度环取较小值 / Match driver t_max, use lower of driver and rate-loop limits |
+
+有界大轴按展开关节角在软边界内折返。无限位大轴还需 `allow_continuous` 才能连续扫描。速度和惯量前馈只用于跟踪，进入 PID 合成限幅和抗饱和。`synergetic_status` 的 `requested/auto_requested` 为请求，`automatic/behavior/big_hold/hold_stable` 为实际来源与行为，`auto_seen/auto_fresh/epoch/auto_seq/auto_age_us/request_version` 描述输入，`reason/rejected/waiting_center` 记录接管或拒绝，`chassis_allowed/chassis_follow` 描述许可与通知。`fault` 仅记录锁存故障。更改后的 Output 需要订阅端重新编译。
+
+Bounded patrol reverses using unwrapped joint position inside the soft limits. Unlimited travel also requires `allow_continuous` for continuous scanning. Only tracking supplies velocity and inertia feed-forward to the PID's saturation and anti-windup logic. Rebuild Output subscribers. Status separates requested mode, actual source and behavior, hold stability, sample age and sequence, rejection and takeover, chassis permission and notification, and latched faults. Chassis notification does not measure wheel speed.
 
 ## 3. 构造接口 / Constructor
 
@@ -136,7 +178,7 @@ All six PIDs use `LibXR::PID<float>::Param` in the order `{k, p, i, d, i_limit, 
 | `param.pitch_topic`（默认 `pitchmotor_angle`） | 发布 | `float` | 大轴平台的固定俯仰角 0 |
 | `param.status_topic`（默认 `synergetic_status`） | 发布 | `Synergetic::Output` | 每周期的关节读数、目标、力矩请求、状态与故障码 |
 
-五个输入 Topic 须在云台构造前创建，名称须与 CMD 和两路 IMU 的发布配置一致。无新数据时保留上次收到的值和源时间戳。`yawmotor_angle` 和 `pitchmotor_angle` 仅在 `ACTIVE` 时发布。与 `Chassis<Omni>` 配合时，保持这两个默认名称，将底盘的 `gimbal_euler_topic_name` 设为平台姿态 Topic（默认 `dmimu2_euler`）。
+五个输入 Topic 须在云台构造前创建，名称须与 CMD 和两路 IMU 的发布配置一致。每路 Topic 串行发布，回调把数据和发布时间一起存入独立的 `LibXR::LatestSnapshot`，仅云台线程读取。两次读取间发布多帧时取最后一帧，无新帧时保留上次的值和时间戳。五路数据不保证同时采样。`yawmotor_angle` 和 `pitchmotor_angle` 仅在 `ACTIVE` 时发布。与 `Chassis<Omni>` 配合时，保持这两个默认名称，将底盘的 `gimbal_euler_topic_name` 设为平台姿态 Topic（默认 `dmimu2_euler`）。
 
 `synergetic_status` 每周期发布。`pit` 是头部俯仰相对中位的机械偏角，`small` 是小轴偏角，`big` 是大轴单圈关节角。放松时仍可通过 `raw_small`、`raw_big`、`raw_pit` 读取驱动最近的反馈。下游模块使用缓存角度前应检查 `state` 和 Topic 时间戳。
 
@@ -155,7 +197,7 @@ All six PIDs use `LibXR::PID<float>::Param` in the order `{k, p, i, d, i_limit, 
 | `param.pitch_topic` (default `pitchmotor_angle`) | Publish | `float` | Fixed platform pitch of zero |
 | `param.status_topic` (default `synergetic_status`) | Publish | `Synergetic::Output` | Joint readings, targets, torque requests, state and fault code for each tick |
 
-Create all five input Topics before constructing the gimbal, using the names configured on CMD and both IMUs. When no new sample arrives, the gimbal retains the previous value and source timestamp. The gimbal publishes `yawmotor_angle` and `pitchmotor_angle` only in `ACTIVE`. With `Chassis<Omni>`, keep these default names and set the chassis parameter `gimbal_euler_topic_name` to the platform attitude Topic (`dmimu2_euler` by default).
+Create all five input Topics before constructing the gimbal, using the names configured on CMD and both IMUs. Serialize publications per Topic. Each callback stores the payload and publication timestamp together in its own `LibXR::LatestSnapshot`. The gimbal thread is the sole reader. It takes the last complete publication on each input and retains the value and timestamp until another arrives. The five inputs can have different sample times. The gimbal publishes `yawmotor_angle` and `pitchmotor_angle` only in `ACTIVE`. With `Chassis<Omni>`, keep these default names and set the chassis parameter `gimbal_euler_topic_name` to the platform attitude Topic (`dmimu2_euler` by default).
 
 The controller publishes `synergetic_status` every tick. Read `pit` for the head pitch offset from center, `small` for the small yaw offset and `big` for the wrapped platform joint angle. The latest driver readings in `raw_small`, `raw_big` and `raw_pit` remain available for calibration while relaxed. Consumers should check `state` and the Topic timestamp before using cached angles.
 
@@ -232,6 +274,16 @@ modules:
             pid_pit_omega: '{1.0f, 0.35f, 1.5f, 0.0f, 0.357f, 2.5f, false}'
             pid_big_follow: '{1.0f, 4.0f, 0.0f, 0.0f, 0.0f, 1.0f, false}'
             pid_big_omega: '{1.0f, 1.4f, 0.0f, 0.0f, 0.0f, 0.5f, false}'
+            auto_enabled: false
+            auto_timeout_us: 0
+            j_yaw: 0.0f
+            j_pit: 0.0f
+            patrol_yaw_rate: 0.0f
+            patrol_range: 0.0f
+            patrol_omega: 0.0f
+            pid_big_hold: '{}'
+            pit_max_torque: 10.0f
+            big_max_torque: 10.0f
           command_topic: "gimbal_cmd"
           head_euler_topic: "dmimu_euler"
           head_gyro_topic: "dmimu_gyro"
@@ -240,6 +292,8 @@ modules:
           yaw_topic: "yawmotor_angle"
           pitch_topic: "pitchmotor_angle"
           status_topic: "synergetic_status"
+          snapshot_topic: nullptr
+          auto_topic: "synergetic_auto_cmd"
       - thread_name: "Synergetic"
       - task_stack_depth: 4096
       - thread_priority: LibXR::Thread::Priority::HIGH
@@ -254,6 +308,8 @@ Here `cmd` comes from `QDU-Robomaster/CMD`, `motor_small_yaw` from `FHU-RoboMast
 For older configurations, move `small_can` and `param.small_feedback_id` to the small yaw driver's `can_bus` and `param.feedback_id`. List `thread_name`, `task_stack_depth` and `thread_priority` directly after `param` at the same level in `args`.
 
 ## 6. 依赖与硬件 / Dependencies and Hardware
+
+- 若 DR16 扩展提供 `DR16Snapshot.hpp`，`Synergetic::RemoteFrame` 直接复用其类型。 / With the optional DR16 extension, `Synergetic::RemoteFrame` aliases its `DR16Snapshot` type.
 
 - `QDU-Robomaster/CMD@same-or-dev` 提供手动命令、控制模式和遥控链路事件。
 - `FHU-RoboMaster/Motor@same-or-dev` 提供三台电机的反馈、使能、放松和力矩控制接口，所用版本须包含 `Motor::Feedback::rx_us`。
@@ -284,9 +340,9 @@ The hardware consists of a GM6020 for small yaw, two DM motors and two independe
 <details>
 <summary>主机测试 / Host Test</summary>
 
-在 helm 工程根目录运行 `bash tests/run_synergetic_tests.sh`，执行控制算法、模拟电机下发和 CAN 反馈测试。下发测试使用真实的 LibXR Topic 和 Event，覆盖三轴下发中途停机、使能中断和遥控上下线。
+在 helm 工程根目录运行 `bash SysID/tests/run_synergetic_tests.sh`，执行控制算法、模拟电机下发和 CAN 反馈测试。下发测试使用真实的 LibXR Topic 和 Event，覆盖连续发布、时间戳保留、三轴下发中途停机、使能中断和遥控上下线。
 
-From the helm project root, run `bash tests/run_synergetic_tests.sh` for controller, motor dispatch and CAN feedback tests. The dispatch test uses LibXR Topics and events to inject stops during torque commands, arming and link changes.
+From the helm project root, run `bash SysID/tests/run_synergetic_tests.sh` for controller, motor dispatch and CAN feedback tests. The dispatch test uses LibXR Topics and events to check consecutive publications, timestamp retention, stops during torque commands, arming and link changes.
 
 在模块目录用 Linux Bash 运行 [`tests/control_test.cpp`](tests/control_test.cpp)。下面的路径以模块位于 `Modules/FHU-RoboMaster/SynergeticGimbal` 为例。测试使用 LibXR PID，覆盖时间戳边界、使能超时、重新使能、随动、半圈方向、自定义回绕周期、多圈行程保护、稳向和故障恢复。
 
@@ -301,7 +357,7 @@ c++ -std=c++20 -pthread -DLIBXR_DEFAULT_SCALAR=double -DLIBXR_LOG_LEVEL=0 \
   -I"$LIBXR"/src/{core,system,utils,structure,middleware,driver,structure/queue} \
   -I"$LIBXR"/src/core/{assert,print,rw} \
   -I"$LIBXR"/src/middleware/{database,logger,message,ramfs,terminal} \
-  -I"$MODULES"/{QDU-Robomaster/CMD,FHU-RoboMaster/Motor} tests/control_test.cpp \
+  -I"$MODULES"/{QDU-Robomaster/CMD,QDU-Robomaster/DR16,FHU-RoboMaster/Motor} tests/control_test.cpp \
   -o /tmp/synergetic-test && /tmp/synergetic-test
 ```
 

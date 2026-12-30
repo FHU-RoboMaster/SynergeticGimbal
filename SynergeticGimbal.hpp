@@ -6,6 +6,8 @@ module_description: 单板双偏航与俯仰随动控制 / Single-board dual-yaw
 depends:
 - id: QDU-Robomaster/CMD
   ref: same-or-dev
+- id: QDU-Robomaster/DR16
+  ref: same-or-dev
 - id: FHU-RoboMaster/Motor
   ref: same-or-dev
 === END MANIFEST === */
@@ -18,9 +20,10 @@ depends:
 
 #include "CMD.hpp"
 #include "Motor.hpp"
-#include "SynergeticGimbalGuard.hpp"
+#include "SynergeticGimbalInput.hpp"
 #include "SynergeticGimbalKinematics.hpp"
 #include "event.hpp"
+#include "latest_snapshot.hpp"
 #include "libxr_def.hpp"
 #include "libxr_time.hpp"
 #include "message.hpp"
@@ -44,8 +47,8 @@ class Controller
 {
  public:
   /**
-   * @brief 保存标定参数，初始化六个 PID 并检查配置。
-   *        Copy the calibration, initialize the six PID loops and validate the settings.
+   * @brief 保存标定参数，初始化 PID 并检查配置。
+   *        Copy the calibration, initialize the PID loops and validate the settings.
    *
    * @param param 三轴控制参数，构造后由控制器持有副本。
    *              Three-axis control settings copied into the controller.
@@ -59,8 +62,13 @@ class Controller
         pid_pit_omega_(param.pid_pit_omega),
         pid_big_follow_(param.pid_big_follow),
         pid_big_omega_(param.pid_big_omega),
+        pid_big_hold_(AngleLoop(param.pid_big_hold)),
         config_valid_(Guard::ValidateConfig(param, kinematics_))
   {
+    pid_pit_omega_.SetOutLimit(
+        std::min(param.pit_max_torque, param.pid_pit_omega.out_limit));
+    pid_big_omega_.SetOutLimit(
+        std::min(param.big_max_torque, param.pid_big_omega.out_limit));
   }
 
   /**
@@ -96,7 +104,32 @@ class Controller
     }
     output.big = kinematics_.ReportedBigYaw(param_);
 
-    if (mode == Mode::RELAX) return Stop(output, Fault::NONE);
+    const auto& in = sample.input;
+    output.requested = mode;
+    output.auto_requested = in.local && in.rc.right > 1;
+    output.rc_seq = in.rc.seq;
+    output.auto_seq = in.frame.seq;
+    output.request_version = in.request_version;
+    output.epoch = in.frame.source_epoch;
+    output.auto_seen = in.frame.valid;
+    output.rejected = in.rejected;
+    if (in.frame.valid) output.auto_age_us = ElapsedUs(sample.now, in.frame.rx_us);
+    output.auto_fresh = param_.auto_enabled && in.frame.valid &&
+                        Fresh(sample.now, in.frame.rx_us, param_.auto_timeout_us);
+    output.reason = in.conflict ? Reason::CONFLICT : reason_;
+    output.waiting_center = takeover_;
+    if (in.stop || mode == Mode::RELAX ||
+        (in.local && state_ == State::RELAX && !in.left_edge && !in.right_edge))
+    {
+      // A stopped takeover needs a later physical confirmation and a new arm edge.
+      if (takeover_ && !in.stop && in.new_rc && in.rc.right == 1 && Neutral(sample))
+      {
+        takeover_ = false;
+        takeover_seq_ = in.rc.seq;
+        output.reason = reason_ = Reason::NONE;
+      }
+      return Stop(output, Fault::NONE);
+    }
     if (state_ == State::FAULT) return Stop(output, fault_);
     if (!config_valid_) return Stop(output, Fault::CONFIG);
 
@@ -110,6 +143,16 @@ class Controller
     const Fault fault =
         Guard::CheckInputs(param_, kinematics_, mode, sample, output, big_valid);
     if (fault != Fault::NONE) return Stop(output, fault);
+
+    if (in.local)
+    {
+      if (automatic_ && (in.malformed || !Guard::FiniteTarget(in.frame)))
+        return Stop(output, Fault::COMMAND);
+      Select(mode, sample, output);
+      if (!armed_) return Stop(output, Fault::NONE);
+    }
+    else if (mode == Mode::AUTOPATROL)
+      return Stop(output, Fault::COMMAND);
 
     const bool dm_enabled = sample.pit_state == 1 && sample.big_state == 1;
     if (state_ == State::ACTIVE && !dm_enabled) return Stop(output, Fault::MOTOR);
@@ -130,19 +173,89 @@ class Controller
         return output;
       }
       state_ = State::ACTIVE;
-      kinematics_.AlignTargets(sample);
     }
 
+    output.automatic = automatic_;
+    output.behavior = takeover_                  ? Behavior::LINK_HOLD
+                      : !automatic_              ? Behavior::MANUAL
+                      : in.frame.has_target      ? Behavior::TRACK
+                      : mode == Mode::AUTOPATROL ? Behavior::PATROL
+                                                 : Behavior::MANUAL;
+    output.big_hold = output.behavior == Behavior::LINK_HOLD;
     if (!Solve(sample, output))
     {
       return Stop(output, Fault::OUTPUT);
     }
     output.state = state_;
+    output.chassis_allowed = mode == Mode::FOLLOW && (!in.local || permit_);
     return output;
   }
 
  private:
   friend class ::SynergeticGimbal;
+
+  static bool Neutral(const Sample& s)
+  {
+    return s.manual_online && !s.input.conflict && s.input.rc.centered &&
+           !s.input.rc.motion &&
+           Fresh(s.now, s.input.rc.rx_us, Guard::COMMAND_MAX_AGE_US) &&
+           Fresh(s.now, s.command_stamp, Guard::COMMAND_MAX_AGE_US);
+  }
+
+  void Select(Mode mode, const Sample& s, Output& out)
+  {
+    const auto& in = s.input;
+    const bool manual = in.rc.right == 1;
+    const bool new_top = in.from_top && in.top_seq != takeover_seq_ &&
+                         in.top_seq - takeover_seq_ < 0x80000000u;
+    const bool patrol = mode == Mode::AUTOPATROL;
+    if (patrol) permit_ = false;
+    if (automatic_ && (in.gap || !out.auto_fresh))
+    {
+      // Arming has no stable reference to hold. Drop the run request.
+      if (state_ != State::ACTIVE) armed_ = false;
+      automatic_ = permit_ = false;
+      takeover_ = interlock_ = true;
+      reason_ = Reason::TIMEOUT;
+    }
+    else if (takeover_)
+    {
+      if (manual && in.new_rc && Neutral(s))
+      {
+        takeover_ = false;
+        takeover_seq_ = in.rc.seq;
+        reason_ = Reason::NONE;
+      }
+    }
+    else if (manual)
+    {
+      automatic_ = false;
+      reason_ = Reason::NONE;
+      if (in.left_edge && in.new_rc && Neutral(s) &&
+          (!interlock_ || (!patrol && new_top)))
+      {
+        armed_ = true;
+        if (!patrol)
+        {
+          permit_ = true;
+          interlock_ = false;
+        }
+      }
+    }
+    else if (!automatic_ && (in.left_edge || (in.right_edge && in.right_was_top)))
+    {
+      reason_ = !param_.auto_enabled ? Reason::DISABLED : in.admission;
+      if (reason_ == Reason::NONE && !out.auto_fresh) reason_ = Reason::STALE;
+      if (reason_ == Reason::NONE &&
+          (in.malformed || !Guard::FiniteTarget(in.frame) ||
+           (interlock_ && (!patrol || !in.right_edge || !in.right_was_top || !armed_)) ||
+           (!armed_ && (!in.left_edge || !Neutral(s)))))
+        reason_ = Reason::UNAUTHORIZED;
+      if (reason_ == Reason::NONE) automatic_ = armed_ = true;
+    }
+    out.reason = reason_;
+    out.waiting_center = takeover_;
+  }
 
   // 角度环输入已在机械限位内。兼容旧配置，避免 PID 再次回绕半圈误差。
   // Errors are already constrained. Ignore legacy cycle flags on the angle loops.
@@ -150,6 +263,43 @@ class Controller
   {
     param.cycle = false;
     return param;
+  }
+
+  void ClearFeedForward()
+  {
+    pid_yaw_angle_.SetFeedForward(0);
+    pid_pit_angle_.SetFeedForward(0);
+    pid_yaw_omega_.SetFeedForward(0);
+    pid_pit_omega_.SetFeedForward(0);
+  }
+
+  bool FeedForward(const AutoFrame& f, Output& out)
+  {
+    auto limit = [](float value, float sign, float angle, float low, float high)
+    {
+      if ((angle <= low && sign * value < 0) || (angle >= high && sign * value > 0))
+        return 0.0f;
+      return value;
+    };
+    auto yaw = [&](float v)
+    { return limit(v, 1, out.small, kinematics_.SmallMin(), kinematics_.SmallMax()); };
+    auto pit = [&](float v)
+    {
+      return limit(v, param_.pit_sign, out.pit, kinematics_.PitMin(),
+                   kinematics_.PitMax());
+    };
+    out.yaw_ff = yaw(f.yaw_dot);
+    out.pit_ff = pit(f.pit_dot);
+    out.yaw_torque_ff = param_.j_yaw * yaw(f.yaw_ddot);
+    out.pit_torque_ff = param_.j_pit * pit(f.pit_ddot);
+    if (!std::isfinite(out.yaw_torque_ff) || !std::isfinite(out.pit_torque_ff))
+      return false;
+    // LibXR includes feed-forward before its finite check, anti-windup and clamp.
+    pid_yaw_angle_.SetFeedForward(out.yaw_ff);
+    pid_pit_angle_.SetFeedForward(out.pit_ff);
+    pid_yaw_omega_.SetFeedForward(out.yaw_torque_ff);
+    pid_pit_omega_.SetFeedForward(out.pit_torque_ff);
+    return true;
   }
 
   /**
@@ -168,8 +318,27 @@ class Controller
     // 乘以微秒换算系数，保持原有 PID 步长的单精度舍入。
     // Multiplication preserves the original single-precision rounding of the PID step.
     const float dt = static_cast<float>(sample.period) * 1e-6f;
+    ClearFeedForward();
+    const bool entering = previous_ != output.behavior || last_auto_ != output.automatic;
+    if (entering)
+    {
+      pid_yaw_angle_.Reset();
+      pid_pit_angle_.Reset();
+      pid_big_follow_.Reset();
+      pid_big_hold_.Reset();
+      pid_yaw_omega_.SetIntegralError(0);
+      pid_big_omega_.SetIntegralError(0);
+      // Retain the pitch rate integral supporting gravity.
+      hold_big_ = sample.big_yaw;
+    }
+    bool takeover = previous_ == Behavior::LINK_HOLD && entering;
+    previous_ = output.behavior;
+    last_auto_ = output.automatic;
     const auto targets =
-        kinematics_.CalculateTargets(param_, sample, output.small, output.pit, dt);
+        kinematics_.Motion(param_, sample, output.small, output.pit, takeover ? 0.f : dt,
+                           output.behavior, entering);
+    if (output.behavior == Behavior::TRACK && !FeedForward(sample.input.frame, output))
+      return false;
     const float yaw_omega = Kinematics::YawRate(sample);
     if (!Guard::CheckTargets(targets, yaw_omega)) return false;
     output.yaw_target = targets.yaw;
@@ -182,7 +351,20 @@ class Controller
 
     // 死区内大轴仍闭环保持零惯性角速度。
     // Inside the deadband the platform rate loop still targets zero inertial rate.
-    if (std::abs(output.small) > param_.deadband)
+    output.yaw_rate_target = target_yaw_omega;
+    output.pit_rate_target = target_pit_omega;
+    if (output.big_hold)
+    {
+      output.big_target = hold_big_;
+      const float error = Wrap(hold_big_ - sample.big_yaw);
+      if (!std::isfinite(error)) return false;
+      output.big_rate_target = pid_big_hold_.Calculate(error, 0, sample.big_rate, dt);
+      output.hold_stable =
+          !entering && std::abs(error) < 0.01f && std::abs(targets.yaw_error) < 0.01f &&
+          std::abs(targets.pit_error) < 0.01f && std::abs(sample.big_rate) < 0.02f &&
+          std::abs(yaw_omega) < 0.02f && std::abs(sample.gyro_y) < 0.02f;
+    }
+    else if (std::abs(output.small) > param_.deadband)
     {
       output.big_rate_target =
           pid_big_follow_.Calculate(0, -param_.follow_sign * output.small, dt);
@@ -194,6 +376,13 @@ class Controller
     if (!Guard::CheckRates(target_yaw_omega, target_pit_omega, output.big_rate_target))
     {
       return false;
+    }
+    auto& big_angle = output.big_hold ? pid_big_hold_ : pid_big_follow_;
+    const float limited_rate = kinematics_.LimitBigRate(output.big_rate_target);
+    if (limited_rate != output.big_rate_target)
+    {
+      big_angle.SetIntegralError(0);
+      output.big_rate_target = limited_rate;
     }
 
     output.yaw_torque = pid_yaw_omega_.Calculate(target_yaw_omega, yaw_omega, dt);
@@ -211,6 +400,17 @@ class Controller
                        output.yaw_torque, pid_yaw_angle_, pid_yaw_omega_);
     Guard::LimitTorque(output.pit, kinematics_.PitMin(), kinematics_.PitMax(),
                        output.pit_torque, pid_pit_angle_, pid_pit_omega_);
+    if (!kinematics_.BigUnlimited())
+    {
+      // 行程使用展开角，不能用发布给底盘的单圈角。
+      // Check the unwrapped joint angle even when the published yaw wraps.
+      Guard::LimitTorque(kinematics_.BigJointAngle(), kinematics_.BigSoftMin(),
+                         kinematics_.BigSoftMax(), output.big_torque, big_angle,
+                         pid_big_omega_);
+    }
+    output.yaw_i = pid_yaw_omega_.GetIntegralError();
+    output.pit_i = pid_pit_omega_.GetIntegralError();
+    output.big_i = pid_big_omega_.GetIntegralError();
     return true;
   }
 
@@ -227,6 +427,17 @@ class Controller
       pid_big_follow_.Reset();
       pid_big_omega_.Reset();
     }
+    armed_ = automatic_ = permit_ = false;
+    if (takeover_) interlock_ = true;
+    output.chassis_allowed = output.automatic = output.big_hold = output.hold_stable =
+        false;
+    output.waiting_center = takeover_;
+    output.behavior = previous_ = Behavior::IDLE;
+    output.yaw_rate_target = output.pit_rate_target = output.big_target = 0;
+    output.yaw_ff = output.pit_ff = output.yaw_torque_ff = output.pit_torque_ff = 0;
+    output.yaw_i = output.pit_i = output.big_i = 0;
+    pid_big_hold_.Reset();
+    ClearFeedForward();
     fault_ = reason;
     state_ = reason == Fault::NONE ? State::RELAX : State::FAULT;
     output.state = state_;
@@ -244,7 +455,14 @@ class Controller
   LibXR::PID<float> pid_pit_omega_;
   LibXR::PID<float> pid_big_follow_;
   LibXR::PID<float> pid_big_omega_;
+  LibXR::PID<float> pid_big_hold_;
   const bool config_valid_;
+  Behavior previous_ = Behavior::IDLE;
+  Reason reason_ = Reason::NONE;
+  bool armed_{}, automatic_{}, permit_{}, takeover_{}, interlock_{};
+  uint32_t takeover_seq_{};
+  float hold_big_{};
+  bool last_auto_{};
 
   State state_ = State::RELAX;
   Fault fault_ = Fault::NONE;
@@ -276,6 +494,8 @@ struct SynergeticGimbalParam
   ///< Topic for the fixed platform pitch of zero
   const char* status_topic = "synergetic_status";  ///< 每拍发布三轴状态和控制输出的 Topic
   ///< Topic for the state and outputs of all three axes on each tick
+  const char* snapshot_topic = nullptr;
+  const char* auto_topic = "synergetic_auto_cmd";
 };
 
 /**
@@ -298,6 +518,13 @@ class SynergeticGimbal
   /// Event IDs for mode requests
   using Mode = Synergetic::Mode;
 
+  enum class Source : uint32_t
+  {
+    MANUAL = 0x20,
+    AUTO_MID,
+    AUTO_BOT
+  };
+
   /**
    * @brief 云台就绪状态变化时发出的事件。
    *        Events emitted when gimbal readiness changes.
@@ -308,8 +535,11 @@ class SynergeticGimbal
     ///< Closed-loop control ended
     FOLLOW_READY,  ///< 随动模式已进入闭环
     ///< Follow mode is active
-    CONTINUOUS_READY  ///< 连续旋转模式已进入闭环
+    CONTINUOUS_READY,  ///< 连续旋转模式已进入闭环
     ///< Continuous mode is active
+    CHASSIS_RELAX,
+    CHASSIS_FOLLOW,
+    LOCAL_ACTIVE
   };
 
   /**
@@ -344,11 +574,13 @@ class SynergeticGimbal
         motor_small_yaw_(motor_small_yaw),
         motor_big_yaw_(motor_big_yaw),
         controller_(param.control),
+        local_(param.snapshot_topic != nullptr),
+        inbox_(param.control.auto_timeout_us),
         gimbal_cmd_(param.command_topic),
         head_euler_(param.head_euler_topic),
-        head_gyro_(param.head_gyro_topic),
+        head_gyro_(param.head_gyro_topic, Gyro::Zero()),
         big_euler_(param.big_euler_topic),
-        big_gyro_(param.big_gyro_topic),
+        big_gyro_(param.big_gyro_topic, Gyro::Zero()),
         topic_yaw_angle_(LibXR::Topic::CreateTopic<float>(param.yaw_topic)),
         topic_pit_angle_(LibXR::Topic::CreateTopic<float>(param.pitch_topic)),
         topic_status_(LibXR::Topic::CreateTopic<Synergetic::Output>(param.status_topic))
@@ -356,15 +588,48 @@ class SynergeticGimbal
     auto mode_callback = LibXR::Callback<uint32_t>::Create(
         [](bool in_isr, SynergeticGimbal* gimbal, uint32_t event_id)
         {
-          UNUSED(in_isr);
           const bool link_event = event_id == CMD::CMD_EVENT_START_CTRL ||
                                   event_id == CMD::CMD_EVENT_LOST_CTRL;
-          gimbal->RequestMode(link_event ? Mode::RELAX : static_cast<Mode>(event_id));
+          if (link_event || event_id == 0) gimbal->RequestMode(Mode::RELAX);
+          if (gimbal->local_)
+          {
+            if (link_event)
+              gimbal->inbox_.Reconnect();
+            else if (!in_isr)
+              gimbal->RecordEdge(event_id);
+          }
+          else if (!link_event && event_id != 0)
+            gimbal->RequestMode(static_cast<Mode>(event_id));
         },
         this);
     for (auto mode : {Mode::RELAX, Mode::FOLLOW, Mode::CONTINUOUS})
     {
       gimbal_event_.Register(static_cast<uint32_t>(mode), mode_callback);
+    }
+    if (local_)
+    {
+      gimbal_event_.Register(static_cast<uint32_t>(Mode::AUTOPATROL), mode_callback);
+      for (auto src : {Source::MANUAL, Source::AUTO_MID, Source::AUTO_BOT})
+        gimbal_event_.Register(static_cast<uint32_t>(src), mode_callback);
+      auto rc = LibXR::Topic::Callback::Create(
+          [](bool isr, Synergetic::Inbox* inbox, const Synergetic::RemoteFrame& frame)
+          {
+            if (!isr) inbox->Remote(frame, LibXR::Timebase::GetMicroseconds());
+          },
+          &inbox_);
+      LibXR::Topic::CreateTopic<Synergetic::RemoteFrame>(param.snapshot_topic)
+          .RegisterCallback(rc);
+      if (param.control.auto_enabled && param.auto_topic)
+      {
+        auto topic = LibXR::Topic::CreateTopic<Synergetic::AutoFrame>(param.auto_topic);
+        auto cb = LibXR::Topic::Callback::Create(
+            [](bool isr, Synergetic::Inbox* inbox, const Synergetic::AutoFrame& frame)
+            {
+              if (!isr) inbox->Receive(frame, LibXR::Timebase::GetMicroseconds());
+            },
+            &inbox_);
+        topic.RegisterCallback(cb);
+      }
     }
     cmd_.GetEvent().Register(CMD::CMD_EVENT_START_CTRL, mode_callback);
     cmd_.GetEvent().Register(CMD::CMD_EVENT_LOST_CTRL, mode_callback);
@@ -384,6 +649,7 @@ class SynergeticGimbal
    *         Reference to the event object owned by this instance.
    */
   LibXR::Event& GetEvent() { return gimbal_event_; }
+  void ResetAutoSession(uint32_t epoch) { inbox_.ResetSession(epoch); }
 
  private:
   /**
@@ -416,37 +682,30 @@ class SynergeticGimbal
   template <class T>
   class Input
   {
-   public:
-    /**
-     * @brief 订阅指定 Topic 并开始等待第一帧数据。
-     *        Subscribe to the specified Topic and start waiting for the first sample.
-     *
-     * @param name 已创建的输入 Topic 名称。
-     *             Name of an existing input Topic.
-     */
-    explicit Input(const char* name) : subscriber_(name) { subscriber_.StartWaiting(); }
+    using Message = LibXR::Topic::Message<T>;
+    using Snapshot = LibXR::LatestSnapshot<Message>;
 
-    /**
-     * @brief 非阻塞地读取数据。无新帧时保留上一帧及其原始发布时间。
-     *        Poll without blocking. Retain the last frame and its publication time.
-     *
-     * @return 缓存的消息，首次接收前时间戳为 0。
-     *         Cached message with a zero timestamp until the first frame arrives.
-     */
-    const LibXR::Topic::Message<T>& Poll()
+   public:
+    // 每个 Topic 串行派发，只有云台线程读取。回调内不等待。
+    // Each Topic serializes writes. Only the gimbal thread reads the snapshot.
+    explicit Input(const char* name, const T& initial = {})
+        : latest_(Message{{}, initial})
     {
-      if (subscriber_.Available())
-      {
-        message_.timestamp = subscriber_.GetTimestamp();
-        message_.data = subscriber_.GetData();
-        subscriber_.StartWaiting();
-      }
-      return message_;
+      auto callback = LibXR::Topic::Callback::Create(
+          [](bool, Snapshot* latest, LibXR::MicrosecondTimestamp stamp, const T& data)
+          { latest->Store({stamp, data}); }, &latest_);
+      LibXR::Topic(LibXR::Topic::WaitTopic(name)).RegisterCallback(callback);
+    }
+
+    Message Poll()
+    {
+      Message message;
+      latest_.LoadLatest(message);
+      return message;
     }
 
    private:
-    LibXR::Topic::ASyncSubscriber<T> subscriber_;
-    LibXR::Topic::Message<T> message_{};
+    Snapshot latest_;
   };
 
   /**
@@ -519,6 +778,17 @@ class SynergeticGimbal
     sample.pit_temp = pit.temp;
     sample.big_temp = big.temp;
 
+    if (local_)
+    {
+      const bool stop =
+          mode_request_.fetch_and(~STOP_PENDING, std::memory_order_acquire) &
+          STOP_PENDING;
+      sample.input = inbox_.Take(stop);
+      sample.input.conflict = cmd_.GetCtrlMode() != CMD::Mode::CMD_OP_CTRL;
+      // Keep stick values paired with the physical switch frame even if CMD republishes.
+      sample.yaw_stick = sample.input.rc.yaw;
+      sample.pit_stick = sample.input.rc.pit;
+    }
     const auto now = LibXR::Timebase::GetMicroseconds();
     sample.period = (now - last_sample_time_).ToMicrosecond();
     last_sample_time_ = now;
@@ -530,6 +800,18 @@ class SynergeticGimbal
   // Publish mode and stop together. Only the control thread consumes a pending stop.
   static constexpr uint32_t STOP_PENDING = 1U << 31;
   static_assert(std::atomic<uint32_t>::is_always_lock_free);
+
+  void RecordEdge(uint32_t id)
+  {
+    const bool left = id < static_cast<uint32_t>(Source::MANUAL);
+    const uint8_t pos = left ? (id == 0                                     ? 1
+                                : id == static_cast<uint32_t>(Mode::FOLLOW) ? 3
+                                                                            : 2)
+                             : (id == static_cast<uint32_t>(Source::MANUAL)     ? 1
+                                : id == static_cast<uint32_t>(Source::AUTO_MID) ? 3
+                                                                                : 2);
+    inbox_.Edge(left, pos, LibXR::Timebase::GetMicroseconds());
+  }
 
   void RequestMode(Mode mode)
   {
@@ -559,7 +841,7 @@ class SynergeticGimbal
   bool StopRequested() const
   {
     return (mode_request_.load(std::memory_order_acquire) & STOP_PENDING) ||
-           !cmd_.Online();
+           !cmd_.Online() || cmd_.GetCtrlMode() != CMD::Mode::CMD_OP_CTRL;
   }
 
   /// 每次电机调用或 Topic 发布都可能触发停机回调。
@@ -603,19 +885,24 @@ class SynergeticGimbal
   void Control(const Synergetic::Sample& sample)
   {
     using Synergetic::State;
-    const Mode mode = ConsumeMode();
+    const Mode mode = !local_                     ? ConsumeMode()
+                      : sample.input.rc.left == 3 ? Mode::FOLLOW
+                      : sample.input.rc.left == 2 ? Mode::AUTOPATROL
+                                                  : Mode::RELAX;
     auto output = controller_.Step(mode, sample);
     if ((output.state == State::ACTIVE && !Drive(output)) ||
         (output.state == State::ENABLING && !Arm(sample)) ||
-        (output.state == State::FAULT && StopRequested()))
+        (output.state == State::FAULT &&
+         (!cmd_.Online() || (mode_request_.load() & STOP_PENDING))))
     {
       output = controller_.Stop(output, Synergetic::Fault::NONE);
     }
 
     if (output.state == State::ACTIVE)
     {
-      NotifyReady(mode == Mode::CONTINUOUS ? Signal::CONTINUOUS_READY
-                                           : Signal::FOLLOW_READY);
+      NotifyReady(local_                     ? Signal::LOCAL_ACTIVE
+                  : mode == Mode::CONTINUOUS ? Signal::CONTINUOUS_READY
+                                             : Signal::FOLLOW_READY);
     }
     else
     {
@@ -626,6 +913,25 @@ class SynergeticGimbal
         motor_big_yaw_.Relax();
       }
       NotifyReady(Signal::INACTIVE);
+    }
+    if (local_)
+    {
+      if (output.state == State::ACTIVE && StopRequested())
+      {
+        output = controller_.Stop(output, Synergetic::Fault::NONE);
+        motor_small_yaw_.Relax();
+        motor_pit_.Relax();
+        motor_big_yaw_.Relax();
+        NotifyReady(Signal::INACTIVE);
+      }
+      const auto signal =
+          output.chassis_allowed ? Signal::CHASSIS_FOLLOW : Signal::CHASSIS_RELAX;
+      if (signal != last_chassis_)
+      {
+        last_chassis_ = signal;
+        gimbal_event_.Active(static_cast<uint32_t>(signal));
+      }
+      output.chassis_follow = signal == Signal::CHASSIS_FOLLOW;
     }
     topic_status_.Publish(output, last_sample_time_);
   }
@@ -692,11 +998,15 @@ class SynergeticGimbal
   Motor& motor_big_yaw_;
   Synergetic::Controller controller_;
 
+  const bool local_;
+  Synergetic::Inbox inbox_;
+  Signal last_chassis_ = Signal::INACTIVE;
+  using Gyro = Eigen::Matrix<float, 3, 1>;
   Input<CMD::GimbalCMD> gimbal_cmd_;
   Input<LibXR::EulerAngle<float>> head_euler_;
-  Input<Eigen::Matrix<float, 3, 1>> head_gyro_;
+  Input<Gyro> head_gyro_;
   Input<LibXR::EulerAngle<float>> big_euler_;
-  Input<Eigen::Matrix<float, 3, 1>> big_gyro_;
+  Input<Gyro> big_gyro_;
   LibXR::Topic topic_yaw_angle_;
   LibXR::Topic topic_pit_angle_;
   LibXR::Topic topic_status_;

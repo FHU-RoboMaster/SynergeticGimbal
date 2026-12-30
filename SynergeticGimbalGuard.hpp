@@ -18,8 +18,9 @@ enum class Mode : uint32_t
   ///< Release all axes
   FOLLOW,  ///< 小轴稳向，大轴跟随小轴偏角
   ///< Stabilize the head and drive the platform to center the small yaw axis
-  CONTINUOUS  ///< 按随动方式控制，要求大轴允许连续旋转
+  CONTINUOUS,  ///< 按随动方式控制，要求大轴允许连续旋转
   ///< Follow the head only if continuous platform rotation is permitted
+  AUTOPATROL
 };
 
 /**
@@ -108,6 +109,16 @@ struct Output
   ///< Pitch torque request (N·m)
   float big_torque{};  ///< 大轴力矩请求 (N·m)
   ///< Platform torque request (N·m)
+  Mode requested = Mode::RELAX;
+  Behavior behavior = Behavior::IDLE;
+  Reason reason = Reason::NONE, rejected = Reason::NONE;
+  uint32_t rc_seq{}, auto_seq{}, epoch{}, request_version{};
+  uint64_t auto_age_us = UINT64_MAX;
+  bool auto_requested{}, auto_seen{}, auto_fresh{}, automatic{}, waiting_center{};
+  bool big_hold{}, hold_stable{}, chassis_allowed{}, chassis_follow{};
+  float big_target{}, yaw_rate_target{}, pit_rate_target{};
+  float yaw_ff{}, pit_ff{}, yaw_torque_ff{}, pit_torque_ff{};
+  float yaw_i{}, pit_i{}, big_i{};
 };
 
 /**
@@ -142,7 +153,15 @@ class Guard
   /// 使能期限与同一拍到达的就绪反馈冲突时，优先报超时。
   /// The arming deadline takes precedence over readiness on the same tick.
   static constexpr uint64_t ENABLE_TIMEOUT_US = 100000;
+  static constexpr uint64_t COMMAND_MAX_AGE_US = 100000;
   static constexpr uint64_t MOTOR_MAX_AGE_US = 50000;
+
+  static bool FiniteTarget(const AutoFrame& f)
+  {
+    return !f.has_target || (std::isfinite(f.yaw) && std::isfinite(f.pit) &&
+                             std::isfinite(f.yaw_dot) && std::isfinite(f.pit_dot) &&
+                             std::isfinite(f.yaw_ddot) && std::isfinite(f.pit_ddot));
+  }
 
   /// RELAX 期间也要检查大轴反馈，避免在恢复后误判圈数。
   /// Check platform feedback even in RELAX to detect gaps in turn tracking.
@@ -204,6 +223,23 @@ class Guard
       return false;
     }
 
+    if (!(std::isfinite(param.big_max_torque) &&
+          param.big_max_torque > LibXR::PID_SIGMA &&
+          std::isfinite(param.pit_max_torque) && param.pit_max_torque > LibXR::PID_SIGMA))
+      return false;
+    if (param.auto_enabled &&
+        (!param.auto_timeout_us || !ValidatePid(param.pid_big_hold) ||
+         param.pid_big_hold.cycle ||
+         param.pid_big_hold.out_limit > param.pid_big_follow.out_limit ||
+         !std::isfinite(param.j_yaw) || param.j_yaw < 0 || !std::isfinite(param.j_pit) ||
+         param.j_pit < 0 ||
+         !(param.patrol_yaw_rate > 0 && param.patrol_yaw_rate <= param.yaw_rate &&
+           param.patrol_yaw_rate <= param.pid_yaw_angle.out_limit &&
+           param.patrol_range >= 0 && param.patrol_range <= (pit_max - pit_min) / 2 &&
+           param.patrol_omega >= 0 && std::isfinite(param.patrol_omega) &&
+           param.patrol_range * param.patrol_omega <= param.pit_rate)))
+      return false;
+
     return ValidatePid(param.pid_yaw_angle) && ValidatePid(param.pid_yaw_omega) &&
            ValidatePid(param.pid_pit_angle) && ValidatePid(param.pid_pit_omega) &&
            ValidatePid(param.pid_big_follow) && ValidatePid(param.pid_big_omega) &&
@@ -252,7 +288,9 @@ class Guard
       return Fault::TIMING;
     }
 
-    if (!sample.manual_online ||
+    if (!sample.manual_online || sample.input.conflict ||
+        (sample.input.local &&
+         !Fresh(sample.now, sample.input.rc.rx_us, COMMAND_MAX_AGE_US)) ||
         !Fresh(sample.now, sample.command_stamp, COMMAND_MAX_AGE_US) ||
         !std::isfinite(sample.yaw_stick) || !std::isfinite(sample.pit_stick))
     {
@@ -362,7 +400,6 @@ class Guard
 
  private:
   static constexpr uint64_t MAX_PERIOD_US = 10000;
-  static constexpr uint64_t COMMAND_MAX_AGE_US = 100000;
   static constexpr uint64_t IMU_MAX_AGE_US = 50000;
   static constexpr float SMALL_YAW_MAX_TEMP_C = 75.0f;
   static constexpr float DM_MAX_TEMP_C = 90.0f;

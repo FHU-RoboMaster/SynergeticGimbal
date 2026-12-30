@@ -4,6 +4,9 @@
 #include <cmath>
 #include <cstdint>
 
+#if __has_include("DR16Snapshot.hpp")
+#include "DR16Snapshot.hpp"
+#endif
 #include "libxr_def.hpp"
 #include "libxr_time.hpp"
 #include "pid.hpp"
@@ -66,6 +69,12 @@ struct SynergeticControlParam
   ///< Platform follow PID that converts small yaw offset to a rate target
   LibXR::PID<float>::Param pid_big_omega{};  ///< 大轴角速度环 PID
   ///< Platform rate-loop PID
+  bool auto_enabled = false;
+  uint32_t auto_timeout_us = 0;
+  float j_yaw = 0, j_pit = 0;
+  float patrol_yaw_rate = 0, patrol_range = 0, patrol_omega = 0;
+  LibXR::PID<float>::Param pid_big_hold{};
+  float pit_max_torque = 10, big_max_torque = 10;  // DM MIT t_max (N m)
 };
 
 /**
@@ -74,7 +83,62 @@ struct SynergeticControlParam
  */
 namespace Synergetic
 {
-/// 运行期只保留标定和限位，六组 PID 各自持有参数副本。
+#if __has_include("DR16Snapshot.hpp")
+using RemoteFrame = DR16Snapshot;
+#else
+// 标准 DR16 仅支持手动事件。外部快照发布者可使用此 Topic 类型。
+// Stock DR16 uses manual events. An external publisher can supply this Topic type.
+struct RemoteFrame
+{
+  uint64_t rx_us{};
+  uint32_t seq{};
+  uint8_t left{}, right{};
+  bool centered{}, motion{};
+  float yaw{}, pit{};
+};
+#endif
+
+enum class Behavior : uint8_t
+{
+  IDLE,
+  MANUAL,
+  TRACK,
+  PATROL,
+  LINK_HOLD
+};
+enum class Reason : uint8_t
+{
+  NONE,
+  DISABLED,
+  NO_FRAME,
+  STALE,
+  INVALID,
+  SEQUENCE,
+  EPOCH,
+  ORDER,
+  UNAUTHORIZED,
+  TIMEOUT,
+  CONFLICT
+};
+struct AutoFrame
+{
+  uint64_t rx_us{};
+  uint32_t source_epoch{}, seq{};
+  bool valid{}, has_target{};
+  float yaw{}, pit{}, yaw_dot{}, pit_dot{}, yaw_ddot{}, pit_ddot{};
+};
+
+struct OperatorInput
+{
+  RemoteFrame rc{};
+  AutoFrame frame{};
+  bool local{}, new_rc{}, left_edge{}, right_edge{}, from_top{}, right_was_top{};
+  bool gap{}, malformed{}, conflict{}, stop{};
+  uint32_t request_version{}, top_seq{};
+  Reason admission = Reason::NO_FRAME, rejected = Reason::NONE;
+};
+
+/// 运行期只保留标定和限位，PID 各自持有参数副本。
 /// Retain only joint settings at runtime. Each LibXR PID owns its parameters.
 struct JointSettings
 {
@@ -89,7 +153,14 @@ struct JointSettings
         pit_sign(p.pit_sign),
         yaw_rate(p.yaw_rate),
         pit_rate(p.pit_rate),
-        allow_continuous(p.allow_continuous)
+        allow_continuous(p.allow_continuous),
+        auto_enabled(p.auto_enabled),
+        auto_timeout_us(p.auto_timeout_us),
+        j_yaw(p.j_yaw),
+        j_pit(p.j_pit),
+        patrol_yaw_rate(p.patrol_yaw_rate),
+        patrol_range(p.patrol_range),
+        patrol_omega(p.patrol_omega)
   {
   }
 
@@ -97,7 +168,9 @@ struct JointSettings
   float big_zero, big_ratio, big_period;
   float follow_sign, deadband, pit_zero, pit_sign;
   float yaw_rate, pit_rate;
-  bool allow_continuous;
+  bool allow_continuous, auto_enabled;
+  uint32_t auto_timeout_us;
+  float j_yaw, j_pit, patrol_yaw_rate, patrol_range, patrol_omega;
 };
 
 /// 按 LibXR 当前时基计算间隔。超出时基范围的输入不能参与回绕运算。
@@ -182,6 +255,7 @@ struct Sample
   ///< Pitch motor state, 0 disabled, 1 enabled, other values indicate a fault
   uint8_t big_state{};  ///< 大轴电机状态，0 失能，1 使能，其他值表示故障
   ///< Platform motor state, 0 disabled, 1 enabled, other values indicate a fault
+  OperatorInput input{};
 };
 
 /**
@@ -226,6 +300,21 @@ class Kinematics
   float BigMin() const { return big_min_; }
   float BigMax() const { return big_max_; }
   bool BigUnlimited() const { return big_unlimited_; }
+  // 在硬保护线内留出制动余量。短行程每侧最多占用该侧的四分之一。
+  // Reserve braking space inside each hard stop, capped for short travel.
+  float BigSoftMin() const { return big_min_ + std::min(0.05f, -0.25f * big_min_); }
+  float BigSoftMax() const { return big_max_ - std::min(0.05f, 0.25f * big_max_); }
+
+  float LimitBigRate(float rate) const
+  {
+    if (big_unlimited_) return rate;
+    // Only taper outward motion. Leave braking and inward travel available.
+    constexpr float APPROACH_GAIN = 4.0f;  // s^-1
+    const float lower = std::min(0.0f, BigSoftMin() - big_joint_angle_);
+    const float upper = std::max(0.0f, BigSoftMax() - big_joint_angle_);
+    return std::clamp(rate, APPROACH_GAIN * lower, APPROACH_GAIN * upper);
+  }
+
   float PitMin() const { return pit_min_; }
   float PitMax() const { return pit_max_; }
 
@@ -359,17 +448,58 @@ class Kinematics
   Targets CalculateTargets(const JointSettings& param, const Sample& sample, float small,
                            float pit, float dt)
   {
-    const float yaw_step =
-        std::clamp(sample.yaw_stick, -1.0f, 1.0f) * param.yaw_rate * dt;
-    const float pit_step =
-        std::clamp(sample.pit_stick, -1.0f, 1.0f) * param.pit_rate * dt;
+    return Resolve(
+        param, sample, small, pit,
+        yaw_target_ + std::clamp(sample.yaw_stick, -1.0f, 1.0f) * param.yaw_rate * dt,
+        pit_target_ + std::clamp(sample.pit_stick, -1.0f, 1.0f) * param.pit_rate * dt);
+  }
 
-    const float yaw_error = std::clamp(Wrap(yaw_target_ + yaw_step - sample.yaw),
-                                       small_min_ - small, small_max_ - small);
+  Targets Motion(const JointSettings& p, const Sample& s, float small, float pit,
+                 float dt, Behavior behavior, bool entering)
+  {
+    if (entering)
+    {
+      AlignTargets(s);
+      reference_yaw_ = s.yaw;
+      reference_pit_ = s.pitch;
+      start_us_ = s.now;
+      direction_ = 1;
+      amplitude_ =
+          std::max(0.0f, std::min({p.patrol_range, pit - pit_min_, pit_max_ - pit}));
+    }
+    if (behavior == Behavior::MANUAL) return CalculateTargets(p, s, small, pit, dt);
+    if (behavior == Behavior::TRACK)
+      return Resolve(p, s, small, pit, s.input.frame.yaw, s.input.frame.pit);
+    if (behavior == Behavior::LINK_HOLD)
+      return Resolve(p, s, small, pit, reference_yaw_, reference_pit_);
+
+    if (!big_unlimited_)
+    {
+      const float margin = std::min(0.05f, (BigSoftMax() - BigSoftMin()) * 0.2f);
+      if (direction_ > 0 && big_joint_angle_ >= BigSoftMax() - margin)
+        direction_ = -1;
+      else if (direction_ < 0 && big_joint_angle_ <= BigSoftMin() + margin)
+        direction_ = 1;
+    }
+    // Use elapsed time, never integrate pitch steps into the center.
+    const float phase =
+        amplitude_ == 0
+            ? 0
+            : static_cast<float>(ElapsedUs(s.now, start_us_)) * 1e-6f * p.patrol_omega;
+    const float step =
+        big_unlimited_ && !p.allow_continuous ? 0 : direction_ * p.patrol_yaw_rate * dt;
+    return Resolve(p, s, small, pit, yaw_target_ + step,
+                   reference_pit_ + amplitude_ * std::sin(phase));
+  }
+
+  Targets Resolve(const JointSettings& param, const Sample& sample, float small,
+                  float pit, float yaw, float pitch)
+  {
+    const float yaw_error =
+        std::clamp(Wrap(yaw - sample.yaw), small_min_ - small, small_max_ - small);
     yaw_target_ = Wrap(sample.yaw + yaw_error);
 
-    const float pit_demand =
-        pit + (pit_target_ + pit_step - sample.pitch) * param.pit_sign;
+    const float pit_demand = pit + (pitch - sample.pitch) * param.pit_sign;
     // 限幅会掩盖溢出，向保护逻辑传递原始非有限值。
     // Preserve overflow for the guard before clamping can hide it.
     if (!std::isfinite(pit_demand))
@@ -391,6 +521,8 @@ class Kinematics
   }
 
  private:
+  float reference_yaw_{}, reference_pit_{}, amplitude_{}, direction_{};
+  uint64_t start_us_{};
   uint64_t last_big_stamp_ = 0;
   const float small_min_;
   const float small_max_;
