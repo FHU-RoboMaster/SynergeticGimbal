@@ -54,13 +54,13 @@ A run request from `RELAX` enters `ENABLING` once configuration and input checks
 
 ### V2 哨兵 / Sentry
 
-标准 DR16 没有快照发布接口。使用该版本时省略 DR16 的第四个参数，将云台的 `snapshot_topic` 设为 `nullptr`，使用手动事件控制。以下配置需要支持快照的 DR16 扩展或等效的 `Synergetic::RemoteFrame` 发布者。
+哨兵配置将 DR16 的 `data_topic` 和云台的 `dr16_topic` 都设为 `"dr16_data"`，先创建 DR16。云台直接读取有效的 `DR16::Data` 和 Topic 接收时间戳，使用 `DR16::GimbalCommand` 与 CMD 共用杆量换算。两项省略时保留手动事件控制。
 
-Stock DR16 has no snapshot publisher. Omit its fourth argument and leave the gimbal's `snapshot_topic` at `nullptr` for manual events. The following setup requires a snapshot-capable DR16 extension or an equivalent `Synergetic::RemoteFrame` publisher.
+哨兵固定使用 `CMD_OP_CTRL`，检查 CMD 在线、模式与命令时效。首帧只建立档位。使能和断联接管要求四通道均在 1024 ± 10，且没有 WASD 或鼠标 X/Y 运动。右 BOT 与 MID 同义，两者间切换不会重新授权。
 
-将 DR16 第四个构造参数和云台的 `snapshot_topic` 都设为 `"dr16_snapshot"`。默认空指针保留旧的手动事件路径。哨兵固定使用 `CMD_OP_CTRL`，用每次 FeedRC 的同帧副本读取杆量，仍检查 CMD 在线、模式与命令时效。首次快照只建立档位。使能和断联接管要求四通道均在 1024 ± 10，且没有 WASD 或鼠标 X/Y 运动。右 BOT 与 MID 同义，两者间切换不会重新授权。
+For sentry mode, set DR16's `data_topic` and the gimbal's `dr16_topic` to `"dr16_data"`. Construct DR16 first. The gimbal reads validated `DR16::Data` with its receive timestamp and shares the stick conversion in `DR16::GimbalCommand` with CMD. Omit both parameters for manual event control.
 
-Set the fourth DR16 constructor argument and the gimbal's `snapshot_topic` to `"dr16_snapshot"`. A null pointer keeps the legacy manual event path. Keep CMD in OP. The sentry reads a copy of the same stick payload passed to FeedRC and checks CMD link, mode and freshness. The first snapshot establishes switch positions. Arming and takeover require all four channels within 1024 ± 10 and no WASD or mouse X/Y movement. Right BOT and MID are equivalent. Switching between them grants no new authorization.
+Keep CMD in OP mode. The gimbal checks the link, mode and command age. The first frame establishes the switch positions. Arming and takeover require all four channels within 1024 ± 10 and no WASD or mouse X/Y movement. Switching between right BOT and MID grants no new authorization.
 
 | 左 / Left | 右 TOP / Manual | 右 MID 或 BOT / Auto request | 底盘 / Chassis |
 |---|---|---|---|
@@ -292,26 +292,25 @@ modules:
           yaw_topic: "yawmotor_angle"
           pitch_topic: "pitchmotor_angle"
           status_topic: "synergetic_status"
-          snapshot_topic: nullptr
+          dr16_topic: nullptr
           auto_topic: "synergetic_auto_cmd"
       - thread_name: "Synergetic"
       - task_stack_depth: 4096
       - thread_priority: LibXR::Thread::Priority::HIGH
 ```
 
-本例的 `cmd` 来自 `QDU-Robomaster/CMD`，`motor_small_yaw` 来自 `FHU-RoboMaster/RMMotor`，`motor_pit` 和 `motor_big_yaw` 来自两个 `FHU-RoboMaster/VanguardDMMotor` 实例。两路 `xiaoshuaijie/DMimu` 实例分别发布头部和平台数据。云台列在这些实例之后、订阅角度的底盘之前。
+本例的 `cmd` 来自 `FHU-RoboMaster/CMD`，`motor_small_yaw` 来自 `FHU-RoboMaster/RMMotor`，`motor_pit` 和 `motor_big_yaw` 来自两个 `FHU-RoboMaster/VanguardDMMotor` 实例。两路 `xiaoshuaijie/DMimu` 实例分别发布头部和平台数据。云台列在这些实例之后、订阅角度的底盘之前。
 
 旧配置中的 `small_can` 和 `param.small_feedback_id` 移至小轴驱动的 `can_bus` 与 `param.feedback_id`。`thread_name`、`task_stack_depth` 和 `thread_priority` 在 `args` 中紧接 `param`，与它同级。
 
-Here `cmd` comes from `QDU-Robomaster/CMD`, `motor_small_yaw` from `FHU-RoboMaster/RMMotor`, and `motor_pit` and `motor_big_yaw` from two `FHU-RoboMaster/VanguardDMMotor` instances. Two `xiaoshuaijie/DMimu` instances publish head and platform data. List the gimbal after these instances and before the chassis that subscribes to its angles.
+Here `cmd` comes from `FHU-RoboMaster/CMD`, `motor_small_yaw` from `FHU-RoboMaster/RMMotor`, and `motor_pit` and `motor_big_yaw` from two `FHU-RoboMaster/VanguardDMMotor` instances. Two `xiaoshuaijie/DMimu` instances publish head and platform data. List the gimbal after these instances and before the chassis that subscribes to its angles.
 
 For older configurations, move `small_can` and `param.small_feedback_id` to the small yaw driver's `can_bus` and `param.feedback_id`. List `thread_name`, `task_stack_depth` and `thread_priority` directly after `param` at the same level in `args`.
 
 ## 6. 依赖与硬件 / Dependencies and Hardware
 
-- 若 DR16 扩展提供 `DR16Snapshot.hpp`，`Synergetic::RemoteFrame` 直接复用其类型。 / With the optional DR16 extension, `Synergetic::RemoteFrame` aliases its `DR16Snapshot` type.
-
-- `QDU-Robomaster/CMD@same-or-dev` 提供手动命令、控制模式和遥控链路事件。
+- `FHU-RoboMaster/DR16@same-or-dev` 提供 DBUS 帧和云台指令换算。 / Supplies DBUS frames and gimbal command conversion.
+- `FHU-RoboMaster/CMD@same-or-dev` 提供手动命令、控制模式和遥控链路事件。
 - `FHU-RoboMaster/Motor@same-or-dev` 提供三台电机的反馈、使能、放松和力矩控制接口，所用版本须包含 `Motor::Feedback::rx_us`。
 - LibXR 提供 PID、Topic、事件、线程和时基。
 
@@ -324,7 +323,7 @@ For older configurations, move `small_can` and `param.small_feedback_id` to the 
 3. 大轴转过已知角度时，以电机转角绝对值除以关节转角绝对值得到 `big_ratio`。反馈已是关节角时填 1。若反馈会回绕，控制器先累加相邻读数的最短角差，再按传动比换算关节角。使用回绕反馈时，上电位置与 `big_zero` 的距离须小于半个 `big_period`。
 4. 有限行程的大轴预留机械余量后填写 `big_min`、`big_max`，保留 `allow_continuous: false`。核对三轴正方向、量程与限位后再确认 `calibrated`。
 
-- `QDU-Robomaster/CMD@same-or-dev` provides manual commands, control mode and remote link events.
+- `FHU-RoboMaster/CMD@same-or-dev` provides manual commands, control mode and remote link events.
 - `FHU-RoboMaster/Motor@same-or-dev` provides feedback, enable, release and torque interfaces for all three motors. The selected version must include `Motor::Feedback::rx_us`.
 - LibXR provides PID, Topics, events, threads and the timebase.
 
@@ -357,7 +356,7 @@ c++ -std=c++20 -pthread -DLIBXR_DEFAULT_SCALAR=double -DLIBXR_LOG_LEVEL=0 \
   -I"$LIBXR"/src/{core,system,utils,structure,middleware,driver,structure/queue} \
   -I"$LIBXR"/src/core/{assert,print,rw} \
   -I"$LIBXR"/src/middleware/{database,logger,message,ramfs,terminal} \
-  -I"$MODULES"/{QDU-Robomaster/CMD,QDU-Robomaster/DR16,FHU-RoboMaster/Motor} tests/control_test.cpp \
+  -I"$MODULES"/{FHU-RoboMaster/CMD,FHU-RoboMaster/DR16,FHU-RoboMaster/Motor} tests/control_test.cpp \
   -o /tmp/synergetic-test && /tmp/synergetic-test
 ```
 

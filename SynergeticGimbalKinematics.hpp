@@ -4,9 +4,6 @@
 #include <cmath>
 #include <cstdint>
 
-#if __has_include("DR16Snapshot.hpp")
-#include "DR16Snapshot.hpp"
-#endif
 #include "libxr_def.hpp"
 #include "libxr_time.hpp"
 #include "pid.hpp"
@@ -83,21 +80,6 @@ struct SynergeticControlParam
  */
 namespace Synergetic
 {
-#if __has_include("DR16Snapshot.hpp")
-using RemoteFrame = DR16Snapshot;
-#else
-// 标准 DR16 仅支持手动事件。外部快照发布者可使用此 Topic 类型。
-// Stock DR16 uses manual events. An external publisher can supply this Topic type.
-struct RemoteFrame
-{
-  uint64_t rx_us{};
-  uint32_t seq{};
-  uint8_t left{}, right{};
-  bool centered{}, motion{};
-  float yaw{}, pit{};
-};
-#endif
-
 enum class Behavior : uint8_t
 {
   IDLE,
@@ -130,7 +112,10 @@ struct AutoFrame
 
 struct OperatorInput
 {
-  RemoteFrame rc{};
+  uint64_t rc_stamp{};
+  uint32_t rc_seq{};
+  uint8_t left{}, right{};
+  bool neutral{};
   AutoFrame frame{};
   bool local{}, new_rc{}, left_edge{}, right_edge{}, from_top{}, right_was_top{};
   bool gap{}, malformed{}, conflict{}, stop{};

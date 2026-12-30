@@ -290,7 +290,7 @@ class Guard
 
     if (!sample.manual_online || sample.input.conflict ||
         (sample.input.local &&
-         !Fresh(sample.now, sample.input.rc.rx_us, COMMAND_MAX_AGE_US)) ||
+         !Fresh(sample.now, sample.input.rc_stamp, COMMAND_MAX_AGE_US)) ||
         !Fresh(sample.now, sample.command_stamp, COMMAND_MAX_AGE_US) ||
         !std::isfinite(sample.yaw_stick) || !std::isfinite(sample.pit_stick))
     {

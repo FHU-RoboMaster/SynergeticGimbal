@@ -4,9 +4,9 @@
 /* === MODULE MANIFEST V2 ===
 module_description: 单板双偏航与俯仰随动控制 / Single-board dual-yaw and pitch controller
 depends:
-- id: QDU-Robomaster/CMD
+- id: FHU-RoboMaster/CMD
   ref: same-or-dev
-- id: QDU-Robomaster/DR16
+- id: FHU-RoboMaster/DR16
   ref: same-or-dev
 - id: FHU-RoboMaster/Motor
   ref: same-or-dev
@@ -106,8 +106,8 @@ class Controller
 
     const auto& in = sample.input;
     output.requested = mode;
-    output.auto_requested = in.local && in.rc.right > 1;
-    output.rc_seq = in.rc.seq;
+    output.auto_requested = in.local && in.right > 1;
+    output.rc_seq = in.rc_seq;
     output.auto_seq = in.frame.seq;
     output.request_version = in.request_version;
     output.epoch = in.frame.source_epoch;
@@ -122,10 +122,10 @@ class Controller
         (in.local && state_ == State::RELAX && !in.left_edge && !in.right_edge))
     {
       // A stopped takeover needs a later physical confirmation and a new arm edge.
-      if (takeover_ && !in.stop && in.new_rc && in.rc.right == 1 && Neutral(sample))
+      if (takeover_ && !in.stop && in.new_rc && in.right == 1 && Neutral(sample))
       {
         takeover_ = false;
-        takeover_seq_ = in.rc.seq;
+        takeover_seq_ = in.rc_seq;
         output.reason = reason_ = Reason::NONE;
       }
       return Stop(output, Fault::NONE);
@@ -196,16 +196,15 @@ class Controller
 
   static bool Neutral(const Sample& s)
   {
-    return s.manual_online && !s.input.conflict && s.input.rc.centered &&
-           !s.input.rc.motion &&
-           Fresh(s.now, s.input.rc.rx_us, Guard::COMMAND_MAX_AGE_US) &&
+    return s.manual_online && !s.input.conflict && s.input.neutral &&
+           Fresh(s.now, s.input.rc_stamp, Guard::COMMAND_MAX_AGE_US) &&
            Fresh(s.now, s.command_stamp, Guard::COMMAND_MAX_AGE_US);
   }
 
   void Select(Mode mode, const Sample& s, Output& out)
   {
     const auto& in = s.input;
-    const bool manual = in.rc.right == 1;
+    const bool manual = in.right == 1;
     const bool new_top = in.from_top && in.top_seq != takeover_seq_ &&
                          in.top_seq - takeover_seq_ < 0x80000000u;
     const bool patrol = mode == Mode::AUTOPATROL;
@@ -223,7 +222,7 @@ class Controller
       if (manual && in.new_rc && Neutral(s))
       {
         takeover_ = false;
-        takeover_seq_ = in.rc.seq;
+        takeover_seq_ = in.rc_seq;
         reason_ = Reason::NONE;
       }
     }
@@ -494,7 +493,7 @@ struct SynergeticGimbalParam
   ///< Topic for the fixed platform pitch of zero
   const char* status_topic = "synergetic_status";  ///< 每拍发布三轴状态和控制输出的 Topic
   ///< Topic for the state and outputs of all three axes on each tick
-  const char* snapshot_topic = nullptr;
+  const char* dr16_topic = nullptr;
   const char* auto_topic = "synergetic_auto_cmd";
 };
 
@@ -574,7 +573,7 @@ class SynergeticGimbal
         motor_small_yaw_(motor_small_yaw),
         motor_big_yaw_(motor_big_yaw),
         controller_(param.control),
-        local_(param.snapshot_topic != nullptr),
+        local_(param.dr16_topic != nullptr),
         inbox_(param.control.auto_timeout_us),
         gimbal_cmd_(param.command_topic),
         head_euler_(param.head_euler_topic),
@@ -612,13 +611,13 @@ class SynergeticGimbal
       for (auto src : {Source::MANUAL, Source::AUTO_MID, Source::AUTO_BOT})
         gimbal_event_.Register(static_cast<uint32_t>(src), mode_callback);
       auto rc = LibXR::Topic::Callback::Create(
-          [](bool isr, Synergetic::Inbox* inbox, const Synergetic::RemoteFrame& frame)
+          [](bool isr, Synergetic::Inbox* inbox, LibXR::MicrosecondTimestamp stamp,
+             const DR16::Data& frame)
           {
-            if (!isr) inbox->Remote(frame, LibXR::Timebase::GetMicroseconds());
+            if (!isr) inbox->Remote(frame, stamp, LibXR::Timebase::GetMicroseconds());
           },
           &inbox_);
-      LibXR::Topic::CreateTopic<Synergetic::RemoteFrame>(param.snapshot_topic)
-          .RegisterCallback(rc);
+      LibXR::Topic(LibXR::Topic::WaitTopic(param.dr16_topic)).RegisterCallback(rc);
       if (param.control.auto_enabled && param.auto_topic)
       {
         auto topic = LibXR::Topic::CreateTopic<Synergetic::AutoFrame>(param.auto_topic);
@@ -783,11 +782,8 @@ class SynergeticGimbal
       const bool stop =
           mode_request_.fetch_and(~STOP_PENDING, std::memory_order_acquire) &
           STOP_PENDING;
-      sample.input = inbox_.Take(stop);
+      sample.input = inbox_.Take(stop, sample);
       sample.input.conflict = cmd_.GetCtrlMode() != CMD::Mode::CMD_OP_CTRL;
-      // Keep stick values paired with the physical switch frame even if CMD republishes.
-      sample.yaw_stick = sample.input.rc.yaw;
-      sample.pit_stick = sample.input.rc.pit;
     }
     const auto now = LibXR::Timebase::GetMicroseconds();
     sample.period = (now - last_sample_time_).ToMicrosecond();
@@ -885,10 +881,10 @@ class SynergeticGimbal
   void Control(const Synergetic::Sample& sample)
   {
     using Synergetic::State;
-    const Mode mode = !local_                     ? ConsumeMode()
-                      : sample.input.rc.left == 3 ? Mode::FOLLOW
-                      : sample.input.rc.left == 2 ? Mode::AUTOPATROL
-                                                  : Mode::RELAX;
+    const Mode mode = !local_                  ? ConsumeMode()
+                      : sample.input.left == 3 ? Mode::FOLLOW
+                      : sample.input.left == 2 ? Mode::AUTOPATROL
+                                               : Mode::RELAX;
     auto output = controller_.Step(mode, sample);
     if ((output.state == State::ACTIVE && !Drive(output)) ||
         (output.state == State::ENABLING && !Arm(sample)) ||

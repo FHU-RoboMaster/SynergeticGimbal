@@ -82,22 +82,27 @@ static void InputBoundaries()
   constexpr uint64_t wrap = (uint64_t{1} << 32) * 1000;
   TestClock::ConfigureWrapRange(wrap - 1, UINT32_MAX);
   Inbox inbox(5000);
+  Sample sample{};
   AutoFrame f{wrap - 3000, 3, UINT32_MAX, true, false};
   inbox.Receive(f, f.rx_us);
   f.seq = 0;
   f.rx_us = wrap - 2000;
   inbox.Receive(f, f.rx_us);
-  assert(inbox.Take(false).frame.seq == 0);
+  assert(inbox.Take(false, sample).frame.seq == 0);
   f.source_epoch = 4;
   inbox.Receive(f, wrap - 1000);
-  assert(inbox.Take(false).rejected == Reason::EPOCH);
+  assert(inbox.Take(false, sample).rejected == Reason::EPOCH);
   Controller controller(AutoCalibration());
   auto tick = [&](uint64_t t, bool start = false)
   {
-    auto sample = Ready(t);
-    sample.input = inbox.Take(false);
+    sample = Ready(t);
+    sample.input = inbox.Take(false, sample);
     sample.input.left_edge = start;
-    sample.input.rc = {t, 1, 2, 3, true, false, 0, 0};
+    sample.input.rc_stamp = t;
+    sample.input.rc_seq = 1;
+    sample.input.left = 2;
+    sample.input.right = 3;
+    sample.input.neutral = true;
     sample.input.admission = Reason::NONE;
     return controller.Step(Mode::AUTOPATROL, sample);
   };
@@ -112,18 +117,34 @@ static void InputBoundaries()
   f.source_epoch = 3;
   f.seq = 1;
   inbox.Receive(f, 3201);
-  assert(inbox.Take(false).frame.source_epoch == 4);
+  assert(inbox.Take(false, sample).frame.source_epoch == 4);
   TestClock::ConfigureWrapRange(original, UINT32_MAX);
 
-#if __has_include("DR16Snapshot.hpp")
   DR16::Data raw{};
+  raw.sw_l = raw.sw_r = 1;
   raw.ch_l_x = raw.ch_l_y = raw.ch_r_x = raw.ch_r_y = 1024;
-  raw.ch_l_y = 1050;
-  assert(!DR16::Snapshot(raw, {}, 1, 1).centered);
+  raw.ch_l_y = 1034;
+  assert(Inbox::Neutral(raw));
+  raw.ch_l_y = 1035;
+  assert(!Inbox::Neutral(raw));
   raw.ch_l_y = 1024;
   raw.x = 1;
-  assert(DR16::Snapshot(raw, {}, 2, 2).motion);
-#endif
+  assert(!Inbox::Neutral(raw));
+  raw.x = 0;
+  raw.ch_r_x = 1684;
+  raw.ch_r_y = 364;
+  inbox.Remote(raw, 1000, 1001);
+  auto in = inbox.Take(false, sample);
+  assert(in.rc_stamp == 1000 && in.rc_seq == 1 && !in.neutral);
+  assert(std::abs(sample.yaw_stick + 1) < 1e-6f &&
+         std::abs(sample.pit_stick - 1) < 1e-6f);
+  raw.sw_l = 3;
+  inbox.Remote(raw, 1000, 1002);
+  inbox.Remote(raw, 999, 1002);
+  in = inbox.Take(false, sample);
+  assert(!in.new_rc && in.left == 1 && in.rc_seq == 1);
+  inbox.Remote(raw, 101001, 101002);
+  assert(inbox.Take(false, sample).stop);
 }
 
 int main()
@@ -300,10 +321,9 @@ int main()
     FOLLOW = 3
   };
   LibXR::Event remote, wheels;
-  auto snapshots = LibXR::Topic::CreateTopic<RemoteFrame>("dr16_snapshot");
-  SynergeticGimbal local(
-      cmd, pit, small, big,
-      {.control = AutoCalibration(), .snapshot_topic = "dr16_snapshot"});
+  auto remote_data = LibXR::Topic::CreateTopic<DR16::Data>("dr16_data");
+  SynergeticGimbal local(cmd, pit, small, big,
+                         {.control = AutoCalibration(), .dr16_topic = "dr16_data"});
   EventBinder bindings({{"dr16", &remote}, {"gimbal", local}, {"chassis", &wheels}},
                        {{{{"dr16", Sw::DR16_SW_L_POS_TOP, "chassis", RELAX},
                           {"dr16", Sw::DR16_SW_L_POS_TOP, "gimbal", Mode::RELAX},
@@ -334,7 +354,7 @@ int main()
                "case,us,rc,left,right,seq,age,state,fault,behavior,reason,yaw,pit,big,wy,"
                "wp,wb,iy,ip,ib,ty,tp,tb,permit,events\n");
   const char* scenario = "A06";
-  uint32_t seq = 0, rc_seq = 0;
+  uint32_t seq = 0;
   uint8_t left = 0, right = 0;
   constexpr uint8_t TOP = 1, BOT = 2, MID = 3;
   rc.gimbal = {};
@@ -345,21 +365,15 @@ int main()
     if (r != right) remote.Active(3 + r - 1);
     left = l;
     right = r;
-    rc.gimbal.yaw = -offset / 660.f;
-    feed();
-#if __has_include("DR16Snapshot.hpp")
     DR16::Data raw{};
     raw.sw_l = l;
     raw.sw_r = r;
     raw.ch_l_y = raw.ch_l_x = raw.ch_r_y = 1024;
     raw.ch_r_x = 1024 + offset;
     raw.key = key;
-    auto snapshot = DR16::Snapshot(raw, rc, now_us, ++rc_seq);
-#else
-    RemoteFrame snapshot{now_us, ++rc_seq, l, r, std::abs(offset) <= 10,
-                         (key & 0x0f) != 0, rc.gimbal.yaw, rc.gimbal.pit};
-#endif
-    snapshots.Publish(snapshot);
+    rc.gimbal = DR16::GimbalCommand(raw);
+    feed();
+    remote_data.Publish(raw, now_us);
   };
   Euler platform{};
   auto step = [&](int dt = 900)

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "DR16.hpp"
 #include "SynergeticGimbalGuard.hpp"
 #include "mutex.hpp"
 #include "timebase.hpp"
@@ -56,12 +57,15 @@ class Inbox
   {
     LibXR::Mutex::LockGuard lock(mutex_);
     ClearEdges();
-    data_.rc = {};
+    data_.rc_stamp = 0;
+    data_.left = data_.right = 0;
+    data_.neutral = false;
+    sticks_ = {};
     top_seen_ = false;
     left_ = right_ = 0;
   }
 
-  // Record proof at the switch event, before FeedRC and the complete snapshot.
+  // Record proof at the switch event, before FeedRC and the validated DBUS frame.
   void Edge(bool left, uint8_t position, uint64_t now)
   {
     LibXR::Mutex::LockGuard lock(mutex_);
@@ -71,71 +75,87 @@ class Inbox
     event_rx_ = received_;
   }
 
-  void Remote(const RemoteFrame& rc, uint64_t now)
+  static bool Neutral(const DR16::Data& rc)
+  {
+    const auto centered = [](int channel)
+    { return std::abs(channel - static_cast<int>(DR16_CH_VALUE_MID)) <= 10; };
+    return centered(rc.ch_l_x) && centered(rc.ch_l_y) && centered(rc.ch_r_x) &&
+           centered(rc.ch_r_y) && !rc.x && !rc.y && !(rc.key & 0x0f);  // W/S/A/D
+  }
+
+  void Remote(const DR16::Data& rc, uint64_t stamp, uint64_t now)
   {
     LibXR::Mutex::LockGuard lock(mutex_);
-    const auto prev = data_.rc;
-    if (!Fresh(now, rc.rx_us, Guard::COMMAND_MAX_AGE_US) || !rc.left || rc.left > 3 ||
-        !rc.right || rc.right > 3 || (prev.rx_us && !Forward(rc.seq, prev.seq)))
+    const auto previous = data_.rc_stamp;
+    if (!Fresh(now, stamp, Guard::COMMAND_MAX_AGE_US) || !rc.sw_l || rc.sw_l > 3 ||
+        !rc.sw_r || rc.sw_r > 3 ||
+        (previous && (stamp == previous || ElapsedUs(stamp, previous) >
+                                               LibXR::Detail::TimebaseMaxValidUs() / 2)))
       return;
-    if (prev.rx_us && (rc.seq - prev.seq != 1 ||
-                       !Fresh(rc.rx_us, prev.rx_us, Guard::COMMAND_MAX_AGE_US)))
+    const auto prev_left = data_.left;
+    const auto prev_right = data_.right;
+    // A later centered frame cannot authorize an earlier displaced switch edge.
+    if (!data_.neutral) data_.left_edge = false;
+    data_.rc_stamp = stamp;
+    ++data_.rc_seq;
+    data_.left = rc.sw_l;
+    data_.right = rc.sw_r;
+    data_.neutral = Neutral(rc);
+    sticks_ = DR16::GimbalCommand(rc);
+    if (previous && !Fresh(stamp, previous, Guard::COMMAND_MAX_AGE_US))
     {
       ClearEdges();
       top_seen_ = false;
       data_.stop = true;
-      data_.rc = rc;
       left_ = right_ = 0;
       return;
     }
-    // A later neutral sample can complete takeover but cannot authorize an older
-    // arm edge that arrived with the sticks displaced.
-    if (!prev.centered || prev.motion) data_.left_edge = false;
-    data_.rc = rc;
     data_.new_rc = true;
-    const bool l = prev.rx_us && prev.left != rc.left;
-    const bool r = prev.rx_us && prev.right != rc.right;
-    if (l && rc.left == 1)
+    const bool l = previous && prev_left != rc.sw_l;
+    const bool r = previous && prev_right != rc.sw_r;
+    if (l && rc.sw_l == 1)
     {
-      top_seen_ = left_ == 1 && rc.right == 1 && prev.right == 1;
-      data_.top_seq = rc.seq;
+      top_seen_ = left_ == 1 && rc.sw_r == 1 && prev_right == 1;
+      data_.top_seq = data_.rc_seq;
     }
-    if (rc.right != 1) top_seen_ = false;
+    if (rc.sw_r != 1) top_seen_ = false;
     if (l || r)
     {
       if (l)
       {
-        data_.left_edge = left_ == rc.left;
-        data_.from_top = top_seen_ && prev.left == 1 && prev.right == 1;
+        data_.left_edge = left_ == rc.sw_l;
+        data_.from_top = top_seen_ && prev_left == 1 && prev_right == 1;
       }
       if (r)
       {
-        data_.right_edge = right_ == rc.right && ((prev.right == 1) != (rc.right == 1));
-        data_.right_was_top = prev.right == 1;
+        data_.right_edge = right_ == rc.sw_r && ((prev_right == 1) != (rc.sw_r == 1));
+        data_.right_was_top = prev_right == 1;
       }
       if (l || data_.right_edge)
       {
         data_.admission = pending_;
         data_.request_version = pending_version_;
         if (pending_ == Reason::NONE &&
-            (event_rx_ == rc.rx_us || !Fresh(rc.rx_us, event_rx_, timeout_)))
+            (event_rx_ == stamp || !Fresh(stamp, event_rx_, timeout_)))
           data_.admission = Reason::ORDER;
       }
     }
     left_ = right_ = 0;
   }
 
-  OperatorInput Take(bool stop)
+  OperatorInput Take(bool stop, Sample& sample)
   {
     LibXR::Mutex::LockGuard lock(mutex_);
+    sample.yaw_stick = sticks_.yaw;
+    sample.pit_stick = sticks_.pit;
     auto result = data_;
     result.local = true;
     result.stop |= stop;
     data_.stop = false;
     data_.gap = data_.malformed = false;
     // Only a complete manual TOP -> MID can survive a pending stop for one tick.
-    if (!stop || !data_.left_edge || !data_.from_top || data_.rc.left != 3 ||
-        data_.rc.right != 1)
+    if (!stop || !data_.left_edge || !data_.from_top || data_.left != 3 ||
+        data_.right != 1)
       ClearEdges();
     return result;
   }
@@ -160,6 +180,7 @@ class Inbox
   LibXR::Mutex mutex_;
   const uint32_t timeout_;
   OperatorInput data_{};
+  CMD::GimbalCMD sticks_{};
   Reason pending_ = Reason::NO_FRAME;
   uint32_t version_{}, pending_version_{}, epoch_{};
   uint64_t received_{}, event_rx_{};

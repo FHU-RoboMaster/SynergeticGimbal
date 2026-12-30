@@ -673,7 +673,11 @@ static Sample Local(uint64_t now, bool target = true)
   auto& in = s.input;
   in.local = in.new_rc = true;
   in.left_edge = now == 200000;
-  in.rc = {now, static_cast<uint32_t>(now), 2, 3, true, false, 0, 0};
+  in.rc_stamp = now;
+  in.rc_seq = static_cast<uint32_t>(now);
+  in.left = 2;
+  in.right = 3;
+  in.neutral = true;
   in.admission = Reason::NONE;
   in.frame = {now - 1, 1, static_cast<uint32_t>(now), true, target};
   return s;
@@ -682,7 +686,7 @@ static Sample Local(uint64_t now, bool target = true)
 static void StartAuto(Controller& c, bool target = true, Mode mode = Mode::AUTOPATROL)
 {
   auto s = Local(200000, target);
-  if (mode == Mode::FOLLOW) s.input.rc.left = 3;
+  if (mode == Mode::FOLLOW) s.input.left = 3;
   Pending(c.Step(mode, s));
 }
 
@@ -693,12 +697,12 @@ static void AutomaticTargets()
   auto request = Local(200000);
   auto denied = disabled.Step(mode, request);
   assert(denied.state == State::RELAX && denied.reason == Reason::DISABLED);
-  request.input.rc.left = 3;
-  request.input.rc.right = 1;
+  request.input.left = 3;
+  request.input.right = 1;
   Pending(disabled.Step(Mode::FOLLOW, request));
   request = Local(201000);
-  request.input.rc.left = 3;
-  request.input.rc.right = 1;
+  request.input.left = 3;
+  request.input.right = 1;
   assert(disabled.Step(Mode::FOLLOW, request).chassis_allowed);
   request.input.stop = true;
   Off(disabled.Step(Mode::FOLLOW, request));
@@ -709,7 +713,7 @@ static void AutomaticTargets()
   for (int i = 1; i < 600; i++)
   {
     auto s = Local(200000 + 1000 * i, false);
-    s.input.rc.left = 3;
+    s.input.left = 3;
     s.yaw_stick = i < 300 ? 1.2f : -0.7f;
     s.pit_stick = 0.9f;
     auto fallback = a.Step(Mode::FOLLOW, s);
